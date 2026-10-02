@@ -68,6 +68,11 @@ class CaptureChannel {
     return _method.invokeMethod('start', {'voxelSize': voxelSizeMeters});
   }
 
+  Future<void> startRecording() {
+    if (simulate) return Future<void>.value();
+    return _method.invokeMethod('startRecording');
+  }
+
   /// Pause without discarding accumulated geometry.
   Future<void> pause() =>
       simulate ? Future<void>.value() : _method.invokeMethod('pause');

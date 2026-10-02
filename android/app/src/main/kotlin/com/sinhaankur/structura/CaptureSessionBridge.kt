@@ -58,6 +58,10 @@ object CaptureSessionBridge {
     return view?.finishSession() ?: emptyFinish()
   }
 
+  fun startRecording() {
+    view?.startRecording()
+  }
+
   fun cancel() {
     pendingStart = false
     view?.cancelSession()

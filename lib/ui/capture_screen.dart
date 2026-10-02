@@ -25,6 +25,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
   double _coverage = 0;
   int _vertexCount = 0;
   bool _scanning = false;
+  bool _recording = false;
   bool _finishing = false;
   bool _starting = false;
   ProcessStage? _processStage;
@@ -78,6 +79,16 @@ class _CaptureScreenState extends State<CaptureScreen> {
         _error = 'Could not start camera: $e';
         _starting = false;
       });
+    }
+  }
+
+  Future<void> _startRecording() async {
+    if (_recording) return;
+    try {
+      await _channel.startRecording();
+      setState(() => _recording = true);
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not start sensor: $e')));
     }
   }
 
@@ -188,6 +199,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     ? _FinishingIndicator(stage: _processStage)
                     : _CaptureButton(
                         scanning: _scanning,
+                        recording: _recording,
+                        onStart: _startRecording,
                         onFinish: _finish,
                         verts: _vertexCount,
                       ),
@@ -237,37 +250,64 @@ class _CoverageChip extends StatelessWidget {
 }
 
 class _CaptureButton extends StatelessWidget {
-  const _CaptureButton({required this.scanning, required this.onFinish, required this.verts});
+  const _CaptureButton({
+    required this.scanning,
+    required this.recording,
+    required this.onStart,
+    required this.onFinish,
+    required this.verts,
+  });
+
   final bool scanning;
+  final bool recording;
+  final VoidCallback onStart;
   final VoidCallback onFinish;
   final int verts;
 
   @override
   Widget build(BuildContext context) {
+    if (!scanning) {
+      return const Text(
+        'در حال آماده‌سازی...',
+        style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+      );
+    }
+
+    if (!recording) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'برای شروع اسکن دکمه زیر را لمس کنید',
+            style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: Insets.s),
+          FloatingActionButton(
+            onPressed: onStart,
+            backgroundColor: Colors.white,
+            foregroundColor: Colors.red,
+            child: const Icon(Icons.fiber_manual_record, size: 34),
+          ),
+        ],
+      );
+    }
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          scanning 
-              ? (verts == 0 
-                  ? 'گوشی را در محیط حرکت دهید تا سنسور عمق‌سنج فعال شود...' 
-                  : 'به آرامی حرکت کنید تا تمام سطوح اسکن شوند')
-              : 'در حال آماده‌سازی...',
+          verts == 0 
+              ? 'گوشی را در محیط حرکت دهید تا سنسور عمق‌سنج فعال شود...' 
+              : 'به آرامی حرکت کنید تا تمام سطوح اسکن شوند',
           style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
         ),
         const SizedBox(height: Insets.s),
-        GestureDetector(
-          onTap: scanning ? onFinish : null,
-          child: Container(
-            width: 74,
-            height: 74,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: Colors.white,
-              border: Border.all(color: const Color(0xFF4CC2FF), width: 4),
-            ),
-            child: const Icon(Icons.check, size: 34, color: Colors.black),
-          ),
+        FloatingActionButton(
+          onPressed: onFinish,
+          backgroundColor: Colors.white,
+          foregroundColor: Colors.black,
+          shape: CircleBorder(side: BorderSide(color: const Color(0xFF4CC2FF), width: 4)),
+          child: const Icon(Icons.check, size: 34),
         ),
       ],
     );

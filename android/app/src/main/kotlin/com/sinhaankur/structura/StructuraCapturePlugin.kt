@@ -41,7 +41,18 @@ class StructuraCapturePlugin(private val activity: Activity) :
         CaptureSessionBridge.resume()
         result.success(null)
       }
-      "finish" -> result.success(CaptureSessionBridge.finish())
+      "startRecording" -> {
+        CaptureSessionBridge.startRecording()
+        result.success(null)
+      }
+      "finish" -> {
+        Thread {
+          val resultData = CaptureSessionBridge.finish()
+          activity.runOnUiThread {
+            result.success(resultData)
+          }
+        }.start()
+      }
       "cancel" -> {
         CaptureSessionBridge.cancel()
         result.success(null)

@@ -36,6 +36,7 @@ class ArCameraView(
   private var hasTof = false
   private var glReady = false
   private var running = false
+  private var recording = false
 
   // Primitive arrays and variables for tracking
   private var points = FloatArray(450_000)
@@ -121,6 +122,7 @@ class ArCameraView(
         }
         session?.resume()
         running = true
+        recording = false
         frameCount = 0
         pointCount = 0
         sumX = 0.0
@@ -139,6 +141,10 @@ class ArCameraView(
       }
     }
     onResume()
+  }
+
+  fun startRecording() {
+    recording = true
   }
 
   fun pauseSession() {
@@ -164,6 +170,7 @@ class ArCameraView(
     onResume()
   }
   fun finishSession(): Map<String, Any> {
+    running = false
     var mesh: ByteArray
     try {
       if (pointCount == 0 || minX == Float.POSITIVE_INFINITY) {
@@ -307,7 +314,7 @@ class ArCameraView(
       GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
 
       frameCount++
-      if (camera.trackingState == TrackingState.TRACKING) {
+      if (camera.trackingState == TrackingState.TRACKING && recording) {
         maybeSampleDepth(frame)
         emitProgress()
       }
