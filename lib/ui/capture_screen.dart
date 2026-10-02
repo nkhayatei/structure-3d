@@ -189,6 +189,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     : _CaptureButton(
                         scanning: _scanning,
                         onFinish: _finish,
+                        verts: _vertexCount,
                       ),
               ),
             ),
@@ -236,9 +237,10 @@ class _CoverageChip extends StatelessWidget {
 }
 
 class _CaptureButton extends StatelessWidget {
-  const _CaptureButton({required this.scanning, required this.onFinish});
+  const _CaptureButton({required this.scanning, required this.onFinish, required this.verts});
   final bool scanning;
   final VoidCallback onFinish;
+  final int verts;
 
   @override
   Widget build(BuildContext context) {
@@ -246,8 +248,12 @@ class _CaptureButton extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(
-          scanning ? 'Move slowly to cover every surface' : 'Starting…',
-          style: const TextStyle(color: Colors.white70, fontSize: 13),
+          scanning 
+              ? (verts == 0 
+                  ? 'گوشی را در محیط حرکت دهید تا سنسور عمق‌سنج فعال شود...' 
+                  : 'به آرامی حرکت کنید تا تمام سطوح اسکن شوند')
+              : 'در حال آماده‌سازی...',
+          style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
         ),
         const SizedBox(height: Insets.s),
         GestureDetector(

@@ -92,7 +92,32 @@ class _ViewerScreenState extends State<ViewerScreen> {
                   right: Insets.l,
                   child: _ModeSelector(
                     mode: _mode,
-                    onChanged: (m) => setState(() => _mode = m),
+                    onChanged: (m) {
+                      if (isPointCloudOnly && (m == ShadeMode.solid || m == ShadeMode.wireframe)) {
+                        showDialog(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            backgroundColor: const Color(0xFF14171F),
+                            title: const Text('چرا Solid و Wireframe کار نمیکنند؟', style: TextStyle(color: Colors.white)),
+                            content: const Text(
+                              'چون اسکن اندرویدی شما در حال حاضر فقط یک مشت نقطه (Dot) تولید میکند، نه یک سطح به هم پیوسته (Mesh).\n\n'
+                              'دکمه Solid برای "توپر کردن سطوح بین نقطه‌ها" است و دکمه Wireframe برای "کشیدن خط بین نقطه‌ها" است.\n\n'
+                              'تا زمانی که در آینده الگوریتم‌های پیچیده مثلث‌بندی (Meshing) را به برنامه اضافه نکنیم، نرم‌افزار نمی‌داند کدام نقطه را باید به کدام نقطه وصل کند تا توپر شود!',
+                              style: TextStyle(color: Colors.white70, height: 1.5, fontSize: 13),
+                              textAlign: TextAlign.justify,
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(ctx),
+                                child: const Text('متوجه شدم'),
+                              ),
+                            ],
+                          ),
+                        );
+                        return; // Do not change mode
+                      }
+                      setState(() => _mode = m);
+                    },
                   ),
                 ),
               ],

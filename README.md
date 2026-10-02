@@ -93,6 +93,11 @@ On-device only. No account, no analytics, no network calls for capture or
 processing. Camera + depth are used solely to build your scan; Photos access is
 only used when *you* save an export. See [`PRIVACY.md`](PRIVACY.md).
 
+## FAQ (سوالات متداول)
+
+**چرا ابزارهای Solid و Wireframe در اندروید کار نمی‌کنند؟**
+چون اسکن اندرویدی شما در حال حاضر فقط یک مشت نقطه (Dot) تولید می‌کند، نه یک سطح به هم پیوسته (Mesh). دکمه Solid برای "توپر کردن سطوح بین نقطه‌ها" است و دکمه Wireframe برای "کشیدن خط بین نقطه‌ها" است. تا زمانی که در آینده الگوریتم‌های پیچیده مثلث‌بندی (Meshing) را به برنامه اضافه نکنیم، نرم‌افزار نمی‌داند کدام نقطه را باید به کدام نقطه وصل کند تا توپر شود!
+
 ## License
 
 MIT — see [`LICENSE`](LICENSE). © Nader Khayati.
