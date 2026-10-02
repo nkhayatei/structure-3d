@@ -183,7 +183,7 @@ class ArCameraView(
           mesh = encodeStm1(floatArrayOf(), floatArrayOf(), intArrayOf())
       } else {
           PointMesher.init(minX, maxX, minY, maxY, minZ, maxZ, VOXEL_SIZE)
-          PointMesher.addPoints(points, pointCount)
+          PointMesher.addPoints(points, pointCount, null)
           mesh = PointMesher.extractMesh()
       }
     } catch (e: Exception) {
