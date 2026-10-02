@@ -122,10 +122,18 @@ class CaptureChannel {
   /// A coverage ramp 0→1 over ~3.5s, ~6 updates/sec, mimicking a live scan.
   Stream<CaptureEvent> _simulatedEvents() async* {
     const steps = 20;
+    yield CaptureEvent(
+      type: 'ready',
+      coverage: 0,
+      frameCount: 0,
+      vertexCount: 0,
+    );
+
     for (var i = 1; i <= steps; i++) {
       await Future<void>.delayed(const Duration(milliseconds: 175));
       final t = i / steps;
       yield CaptureEvent(
+        type: 'progress',
         coverage: t,
         frameCount: i * 10,
         vertexCount: (t * 12000).round(),
@@ -160,12 +168,15 @@ class CaptureSupport {
 /// A live update during a capture session.
 class CaptureEvent {
   CaptureEvent({
+    required this.type,
     required this.coverage,
     required this.frameCount,
     required this.vertexCount,
     this.keyframes = 0,
     this.incrementalMesh,
   });
+
+  final String type;
 
   /// 0..1 rough scanned-coverage estimate (drives the progress ring).
   final double coverage;
@@ -183,6 +194,7 @@ class CaptureEvent {
   factory CaptureEvent.fromMap(Map<Object?, Object?> m) {
     final blob = m['preview'] as Uint8List?;
     return CaptureEvent(
+      type: m['type'] as String? ?? 'progress',
       coverage: (m['coverage'] as num?)?.toDouble() ?? 0,
       frameCount: (m['frameCount'] as num?)?.toInt() ?? 0,
       vertexCount: (m['vertexCount'] as num?)?.toInt() ?? 0,

@@ -37,6 +37,7 @@ class ArCameraView(
   private var glReady = false
   private var running = false
   private var recording = false
+  private var isReadyEmitted = false
 
   // Primitive arrays and variables for tracking
   private var points = FloatArray(450_000)
@@ -123,6 +124,7 @@ class ArCameraView(
         session?.resume()
         running = true
         recording = false
+        isReadyEmitted = false
         frameCount = 0
         pointCount = 0
         sumX = 0.0
@@ -314,9 +316,18 @@ class ArCameraView(
       GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
 
       frameCount++
-      if (camera.trackingState == TrackingState.TRACKING && recording) {
-        maybeSampleDepth(frame)
-        emitProgress()
+      if (camera.trackingState == TrackingState.TRACKING) {
+        if (!isReadyEmitted) {
+          isReadyEmitted = true
+          val evt = mapOf("type" to "ready")
+          activity.runOnUiThread {
+            CaptureSessionBridge.eventSink?.success(evt)
+          }
+        }
+        if (recording) {
+          maybeSampleDepth(frame)
+          emitProgress()
+        }
       }
     } catch (e: CameraNotAvailableException) {
       android.util.Log.e(TAG, "CameraNotAvailable", e)

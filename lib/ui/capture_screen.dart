@@ -25,6 +25,8 @@ class _CaptureScreenState extends State<CaptureScreen> {
   double _coverage = 0;
   int _vertexCount = 0;
   bool _scanning = false;
+  bool _cameraReady = false;
+  bool _showReadyMessage = false;
   bool _recording = false;
   bool _finishing = false;
   bool _starting = false;
@@ -62,10 +64,20 @@ class _CaptureScreenState extends State<CaptureScreen> {
       await _channel.start();
       _sub = _channel.events().listen((e) {
         if (!mounted) return;
-        setState(() {
-          _coverage = e.coverage;
-          _vertexCount = e.vertexCount;
-        });
+        if (e.type == 'ready') {
+          setState(() {
+            _cameraReady = true;
+            _showReadyMessage = true;
+          });
+          Future.delayed(const Duration(seconds: 2), () {
+            if (mounted) setState(() => _showReadyMessage = false);
+          });
+        } else {
+          setState(() {
+            _coverage = e.coverage;
+            _vertexCount = e.vertexCount;
+          });
+        }
       });
       if (!mounted) return;
       setState(() {
@@ -184,11 +196,46 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     icon: const Icon(Icons.close),
                   ),
                   const Spacer(),
-                  _CoverageChip(coverage: _coverage, verts: _vertexCount),
+                  if (_cameraReady) _CoverageChip(coverage: _coverage, verts: _vertexCount),
                 ],
               ),
             ),
           ),
+
+          if (!_cameraReady && _scanning)
+            Positioned.fill(
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.7),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Text(
+                    'لطفا صبر کنید در حال فعالسازی دوربین عمق سنج...',
+                    style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+            ),
+
+          if (_showReadyMessage)
+            Positioned.fill(
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.7),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: const Text(
+                    'Ready',
+                    style: TextStyle(color: Colors.greenAccent, fontSize: 32, fontWeight: FontWeight.bold),
+                  ),
+                ),
+              ),
+            ),
 
           SafeArea(
             child: Align(
@@ -200,6 +247,7 @@ class _CaptureScreenState extends State<CaptureScreen> {
                     : _CaptureButton(
                         scanning: _scanning,
                         recording: _recording,
+                        cameraReady: _cameraReady,
                         onStart: _startRecording,
                         onFinish: _finish,
                         verts: _vertexCount,
@@ -253,6 +301,7 @@ class _CaptureButton extends StatelessWidget {
   const _CaptureButton({
     required this.scanning,
     required this.recording,
+    required this.cameraReady,
     required this.onStart,
     required this.onFinish,
     required this.verts,
@@ -260,17 +309,15 @@ class _CaptureButton extends StatelessWidget {
 
   final bool scanning;
   final bool recording;
+  final bool cameraReady;
   final VoidCallback onStart;
   final VoidCallback onFinish;
   final int verts;
 
   @override
   Widget build(BuildContext context) {
-    if (!scanning) {
-      return const Text(
-        'در حال آماده‌سازی...',
-        style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
-      );
+    if (!scanning || !cameraReady) {
+      return const SizedBox.shrink();
     }
 
     if (!recording) {
