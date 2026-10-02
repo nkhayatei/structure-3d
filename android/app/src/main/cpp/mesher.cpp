@@ -170,9 +170,12 @@ Java_com_sinhaankur_structura_PointMesher_extractMesh(JNIEnv* env, jobject) {
     std::vector<uint32_t> indices;
 
     // 1. Generate vertices for active voxels
+    const int MAX_VERTICES = 200000;
     for (int z = 1; z < activeMesher->D - 2; z++) {
         for (int y = 1; y < activeMesher->H - 2; y++) {
             for (int x = 1; x < activeMesher->W - 2; x++) {
+                
+                if (vertices.size() / 3 >= MAX_VERTICES) goto cap_reached;
                 
                 // Only consider voxels that have been observed (weight > 0)
                 if (activeMesher->weight[activeMesher->idx(x,y,z)] == 0.0f) continue;
@@ -209,10 +212,12 @@ Java_com_sinhaankur_structura_PointMesher_extractMesh(JNIEnv* env, jobject) {
             }
         }
     }
+cap_reached:
 
-    // 2. Generate quads for grid edges that cross ISO
+    const int MAX_INDICES = 900000;
     auto emitQuad = [&](int v1, int v2, int v3, int v4, bool flip) {
         if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) return;
+        if (indices.size() >= MAX_INDICES) return;
         if (flip) {
             indices.push_back(v1); indices.push_back(v3); indices.push_back(v2);
             indices.push_back(v1); indices.push_back(v4); indices.push_back(v3);
@@ -225,6 +230,8 @@ Java_com_sinhaankur_structura_PointMesher_extractMesh(JNIEnv* env, jobject) {
     for (int z = 1; z < activeMesher->D - 2; z++) {
         for (int y = 1; y < activeMesher->H - 2; y++) {
             for (int x = 1; x < activeMesher->W - 2; x++) {
+                
+                if (indices.size() >= MAX_INDICES) goto indices_cap_reached;
                 
                 // Only consider voxels that have been observed
                 if (activeMesher->weight[activeMesher->idx(x,y,z)] == 0.0f) continue;
@@ -263,6 +270,7 @@ Java_com_sinhaankur_structura_PointMesher_extractMesh(JNIEnv* env, jobject) {
             }
         }
     }
+indices_cap_reached:
 
     uint32_t vCount = vertices.size() / 3;
     uint32_t iCount = indices.size();
