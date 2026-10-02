@@ -165,7 +165,16 @@ class ArCameraView(
   }
 
   fun finishSession(): Map<String, Any> {
-    val mesh = encodeStm1(floatArrayOf(), floatArrayOf(), intArrayOf())
+    var mesh: ByteArray
+    try {
+      PointMesher.init(minX, maxX, minY, maxY, minZ, maxZ, VOXEL_SIZE)
+      PointMesher.addPoints(points, pointCount)
+      mesh = PointMesher.extractMesh()
+    } catch (e: Exception) {
+      android.util.Log.e(TAG, "Meshing failed", e)
+      mesh = encodeStm1(floatArrayOf(), floatArrayOf(), intArrayOf())
+    }
+    
     val cloud = encodeStc1(points.copyOf(pointCount * 3))
     val quality = if (hasTof) "lidar" else "depthFromMotion"
     val id = UUID.randomUUID().toString()
