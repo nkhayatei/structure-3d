@@ -318,10 +318,16 @@ class ArCameraView(
       frameCount++
       if (camera.trackingState == TrackingState.TRACKING) {
         if (!isReadyEmitted) {
-          isReadyEmitted = true
-          val evt = mapOf("type" to "ready")
-          activity.runOnUiThread {
-            CaptureSessionBridge.eventSink?.success(evt)
+          try {
+            val depth = frame.acquireDepthImage16Bits()
+            depth.close()
+            isReadyEmitted = true
+            val evt = mapOf("type" to "ready")
+            activity.runOnUiThread {
+              CaptureSessionBridge.eventSink?.success(evt)
+            }
+          } catch (e: Exception) {
+            // Depth not yet available, will try next frame
           }
         }
         if (recording) {
