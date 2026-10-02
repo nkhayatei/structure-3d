@@ -237,13 +237,27 @@ class _CaptureScreenState extends State<CaptureScreen> {
               ),
             ),
 
+          if (_finishing)
+            Positioned.fill(
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.7),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: _FinishingIndicator(stage: _processStage),
+                ),
+              ),
+            ),
+
           SafeArea(
             child: Align(
               alignment: Alignment.bottomCenter,
               child: Padding(
                 padding: const EdgeInsets.only(bottom: Insets.l),
                 child: _finishing
-                    ? _FinishingIndicator(stage: _processStage)
+                    ? const SizedBox.shrink()
                     : _CaptureButton(
                         scanning: _scanning,
                         recording: _recording,
@@ -368,13 +382,17 @@ class _FinishingIndicator extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final label = stage?.label ?? 'Reconstructing mesh…';
+    final label = stage?.label ?? 'در حال ساخت مدل سه‌بعدی...';
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        const CircularProgressIndicator(),
-        const SizedBox(height: Insets.s),
-        Text(label, style: const TextStyle(color: Colors.white70)),
+        const CircularProgressIndicator(color: Colors.white),
+        const SizedBox(height: Insets.m),
+        Text(
+          label,
+          style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
+          textAlign: TextAlign.center,
+        ),
       ],
     );
   }

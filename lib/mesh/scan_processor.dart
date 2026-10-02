@@ -103,9 +103,9 @@ enum ProcessStage { preparing, cleaning, done }
 
 extension ProcessStageLabel on ProcessStage {
   String get label => switch (this) {
-        ProcessStage.preparing => 'Preparing scan…',
-        ProcessStage.cleaning => 'Cleaning & optimizing…',
-        ProcessStage.done => 'Done',
+        ProcessStage.preparing => 'در حال آماده‌سازی فایل سه‌بعدی...',
+        ProcessStage.cleaning => 'در حال بهینه‌سازی و حذف نقاط اضافی...',
+        ProcessStage.done => 'پایان پردازش',
       };
 }
 
