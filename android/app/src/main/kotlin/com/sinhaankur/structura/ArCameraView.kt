@@ -163,13 +163,16 @@ class ArCameraView(
     }
     onResume()
   }
-
   fun finishSession(): Map<String, Any> {
     var mesh: ByteArray
     try {
-      PointMesher.init(minX, maxX, minY, maxY, minZ, maxZ, VOXEL_SIZE)
-      PointMesher.addPoints(points, pointCount)
-      mesh = PointMesher.extractMesh()
+      if (pointCount == 0 || minX == Float.POSITIVE_INFINITY) {
+          mesh = encodeStm1(floatArrayOf(), floatArrayOf(), intArrayOf())
+      } else {
+          PointMesher.init(minX, maxX, minY, maxY, minZ, maxZ, VOXEL_SIZE)
+          PointMesher.addPoints(points, pointCount)
+          mesh = PointMesher.extractMesh()
+      }
     } catch (e: Exception) {
       android.util.Log.e(TAG, "Meshing failed", e)
       mesh = encodeStm1(floatArrayOf(), floatArrayOf(), intArrayOf())

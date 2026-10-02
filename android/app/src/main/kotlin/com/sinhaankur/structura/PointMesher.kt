@@ -5,7 +5,7 @@ object PointMesher {
         System.loadLibrary("structura_mesher")
     }
 
-    external fun init(minX: Float, maxX: Float, minY: Float, maxY: Float, minZ: Float, maxZ: Float, resolution: Float)
-    external fun addPoints(points: FloatArray, count: Int)
-    external fun extractMesh(): ByteArray
+    @JvmStatic external fun init(minX: Float, maxX: Float, minY: Float, maxY: Float, minZ: Float, maxZ: Float, resolution: Float)
+    @JvmStatic external fun addPoints(points: FloatArray, count: Int)
+    @JvmStatic external fun extractMesh(): ByteArray
 }
