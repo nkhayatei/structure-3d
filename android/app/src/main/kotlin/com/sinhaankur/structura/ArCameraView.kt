@@ -173,6 +173,10 @@ class ArCameraView(
   }
   fun finishSession(): Map<String, Any> {
     running = false
+    recording = false
+    try {
+      session?.pause()
+    } catch (_: Exception) {}
     var mesh: ByteArray
     try {
       if (pointCount == 0 || minX == Float.POSITIVE_INFINITY) {
