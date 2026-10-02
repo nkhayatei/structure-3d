@@ -1,0 +1,288 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../capture/capture_channel.dart';
+import '../capture/camera_permission.dart';
+import '../mesh/scan_processor.dart';
+import '../model/scan.dart';
+import 'ar_camera_view.dart';
+import 'theme.dart';
+import 'viewer_screen.dart';
+
+/// Live capture. Shows the native AR camera under Flutter chrome, a coverage
+/// ring, and start/stop controls.
+class CaptureScreen extends StatefulWidget {
+  const CaptureScreen({super.key});
+
+  @override
+  State<CaptureScreen> createState() => _CaptureScreenState();
+}
+
+class _CaptureScreenState extends State<CaptureScreen> {
+  final _channel = CaptureChannel.instance;
+  StreamSubscription<CaptureEvent>? _sub;
+  double _coverage = 0;
+  int _vertexCount = 0;
+  bool _scanning = false;
+  bool _finishing = false;
+  bool _starting = false;
+  ProcessStage? _processStage;
+  String? _error;
+
+  bool get _simulate => _channel.simulate;
+
+  @override
+  void initState() {
+    super.initState();
+    // Simulated mode has no native surface — start immediately.
+    if (_simulate) {
+      _begin();
+    }
+  }
+
+  Future<void> _begin() async {
+    if (_starting || _scanning) return;
+    _starting = true;
+
+    if (!_simulate) {
+      final granted = await ensureCameraPermission();
+      if (!granted) {
+        if (!mounted) return;
+        setState(() {
+          _error = 'Camera permission is required to scan.';
+          _starting = false;
+        });
+        return;
+      }
+    }
+
+    try {
+      await _channel.start();
+      _sub = _channel.events().listen((e) {
+        if (!mounted) return;
+        setState(() {
+          _coverage = e.coverage;
+          _vertexCount = e.vertexCount;
+        });
+      });
+      if (!mounted) return;
+      setState(() {
+        _scanning = true;
+        _starting = false;
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'Could not start camera: $e';
+        _starting = false;
+      });
+    }
+  }
+
+  Future<void> _finish() async {
+    setState(() => _finishing = true);
+    await _sub?.cancel();
+    try {
+      final raw = await _channel.finish();
+      final scan = await ScanProcessor.process(
+        raw,
+        onStage: (stage) {
+          if (mounted) setState(() => _processStage = stage);
+        },
+      );
+      if (!mounted) return;
+      Navigator.of(context).pushReplacement(
+        MaterialPageRoute(builder: (_) => ViewerScreen(scan: scan)),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _finishing = false;
+        _processStage = null;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Could not finish the scan: $e')),
+      );
+    }
+  }
+
+  Future<void> _cancel() async {
+    await _sub?.cancel();
+    await _channel.cancel();
+    if (mounted) Navigator.of(context).pop();
+  }
+
+  @override
+  void dispose() {
+    _sub?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: Stack(
+        children: [
+          Positioned.fill(
+            child: ArCameraView(
+              placeholder: _simulate,
+              onCreated: _simulate ? null : _begin,
+            ),
+          ),
+
+          if (_error != null)
+            Positioned.fill(
+              child: ColoredBox(
+                color: Colors.black54,
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(Insets.l),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _error!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Colors.white70),
+                        ),
+                        const SizedBox(height: Insets.m),
+                        FilledButton(
+                          onPressed: () {
+                            setState(() => _error = null);
+                            _begin();
+                          },
+                          child: const Text('Try again'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+
+          SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.all(Insets.m),
+              child: Row(
+                children: [
+                  IconButton.filledTonal(
+                    onPressed: _finishing ? null : _cancel,
+                    icon: const Icon(Icons.close),
+                  ),
+                  const Spacer(),
+                  _CoverageChip(coverage: _coverage, verts: _vertexCount),
+                ],
+              ),
+            ),
+          ),
+
+          SafeArea(
+            child: Align(
+              alignment: Alignment.bottomCenter,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: Insets.l),
+                child: _finishing
+                    ? _FinishingIndicator(stage: _processStage)
+                    : _CaptureButton(
+                        scanning: _scanning,
+                        onFinish: _finish,
+                      ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CoverageChip extends StatelessWidget {
+  const _CoverageChip({required this.coverage, required this.verts});
+  final double coverage;
+  final int verts;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.55),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            width: 18,
+            height: 18,
+            child: CircularProgressIndicator(
+              value: coverage.clamp(0, 1),
+              strokeWidth: 2.5,
+              backgroundColor: Colors.white24,
+            ),
+          ),
+          const SizedBox(width: 10),
+          Text('${(coverage * 100).round()}%  ·  ${_fmt(verts)} pts',
+              style: const TextStyle(fontSize: 13, color: Colors.white)),
+        ],
+      ),
+    );
+  }
+
+  static String _fmt(int n) => n >= 1000 ? '${(n / 1000).toStringAsFixed(1)}k' : '$n';
+}
+
+class _CaptureButton extends StatelessWidget {
+  const _CaptureButton({required this.scanning, required this.onFinish});
+  final bool scanning;
+  final VoidCallback onFinish;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          scanning ? 'Move slowly to cover every surface' : 'Starting…',
+          style: const TextStyle(color: Colors.white70, fontSize: 13),
+        ),
+        const SizedBox(height: Insets.s),
+        GestureDetector(
+          onTap: scanning ? onFinish : null,
+          child: Container(
+            width: 74,
+            height: 74,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: Colors.white,
+              border: Border.all(color: const Color(0xFF4CC2FF), width: 4),
+            ),
+            child: const Icon(Icons.check, size: 34, color: Colors.black),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _FinishingIndicator extends StatelessWidget {
+  const _FinishingIndicator({this.stage});
+
+  final ProcessStage? stage;
+
+  @override
+  Widget build(BuildContext context) {
+    final label = stage?.label ?? 'Reconstructing mesh…';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const CircularProgressIndicator(),
+        const SizedBox(height: Insets.s),
+        Text(label, style: const TextStyle(color: Colors.white70)),
+      ],
+    );
+  }
+}
