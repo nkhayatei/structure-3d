@@ -29,7 +29,7 @@ import UIKit
         withId: "structura/ar_camera"
       )
 
-      if #available(iOS 13.4, *) {
+      if #available(iOS 14.0, *) {
         StructuraCapturePlugin.register(
           with: registrar(forPlugin: "StructuraCapturePlugin")!
         )

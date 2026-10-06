@@ -18,18 +18,18 @@ class MeshOptimizer {
   static MeshData weld(MeshData m, {double epsilon = 0.001}) {
     if (m.isEmpty) return m;
     final inv = 1.0 / epsilon;
-    final map = <int, int>{}; // spatial-hash key → new vertex index
+    final map =
+        <(int, int, int), int>{}; // Exact cell keys avoid hash collisions.
     final remap = Int32List(m.vertexCount); // old index → new index
     final newPos = <double>[];
     final newCol = <int>[];
     final hasColors = m.hasColors;
 
-    int hash(double x, double y, double z) {
+    (int, int, int) hash(double x, double y, double z) {
       final ix = (x * inv).round();
       final iy = (y * inv).round();
       final iz = (z * inv).round();
-      // 3D → 1D hash (large primes; collisions only cost a bucket compare below)
-      return (ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791);
+      return (ix, iy, iz);
     }
 
     for (var v = 0; v < m.vertexCount; v++) {
@@ -42,7 +42,10 @@ class MeshOptimizer {
         final ni = newPos.length ~/ 3;
         map[key] = ni;
         remap[v] = ni;
-        newPos..add(x)..add(y)..add(z);
+        newPos
+          ..add(x)
+          ..add(y)
+          ..add(z);
         if (hasColors) {
           newCol
             ..add(m.colors[v * 4])
@@ -61,10 +64,15 @@ class MeshOptimizer {
       final a = remap[m.indices[t]];
       final b = remap[m.indices[t + 1]];
       final c = remap[m.indices[t + 2]];
-      if (a != b && b != c && a != c) newIdx..add(a)..add(b)..add(c);
+      if (a != b && b != c && a != c)
+        newIdx
+          ..add(a)
+          ..add(b)
+          ..add(c);
     }
 
     return MeshData(
+      extractionTruncated: m.extractionTruncated,
       positions: Float32List.fromList(newPos),
       indices: Uint32List.fromList(newIdx),
       colors: hasColors ? Uint8List.fromList(newCol) : null,
@@ -102,12 +110,21 @@ class MeshOptimizer {
       final root = find(m.indices[t]);
       triPerComp[root] = (triPerComp[root] ?? 0) + 1;
     }
+    // Never discard the entire measured surface on a small/fragmented scan.
+    // If every component is below the noise threshold, retain surface patches
+    // (two or more triangles) instead of selecting just one fragment.
+    final largest = triPerComp.values.fold<int>(0, math.max);
+    final threshold =
+        largest < minTriangles ? math.min(2, largest) : minTriangles;
     // keep triangles whose component is big enough
     final keep = <int>[];
     for (var t = 0; t < m.indices.length; t += 3) {
       final root = find(m.indices[t]);
-      if ((triPerComp[root] ?? 0) >= minTriangles) {
-        keep..add(m.indices[t])..add(m.indices[t + 1])..add(m.indices[t + 2]);
+      if ((triPerComp[root] ?? 0) >= threshold) {
+        keep
+          ..add(m.indices[t])
+          ..add(m.indices[t + 1])
+          ..add(m.indices[t + 2]);
       }
     }
     return _compact(m, Uint32List.fromList(keep));
@@ -141,6 +158,7 @@ class MeshOptimizer {
       }
     }
     return MeshData(
+      extractionTruncated: m.extractionTruncated,
       positions: m.positions,
       indices: m.indices,
       normals: n,
@@ -186,7 +204,10 @@ class MeshOptimizer {
       final z = m.positions[v * 3 + 2];
       final k = key(x, y, z);
       final c = accum.putIfAbsent(k, () => _Cell());
-      c.add(x, y, z,
+      c.add(
+          x,
+          y,
+          z,
           m.hasColors ? m.colors[v * 4] : 0,
           m.hasColors ? m.colors[v * 4 + 1] : 0,
           m.hasColors ? m.colors[v * 4 + 2] : 0);
@@ -199,7 +220,10 @@ class MeshOptimizer {
     for (final entry in accum.entries) {
       cellIndex[entry.key] = ni++;
       final c = entry.value;
-      newPos..add(c.x / c.n)..add(c.y / c.n)..add(c.z / c.n);
+      newPos
+        ..add(c.x / c.n)
+        ..add(c.y / c.n)
+        ..add(c.z / c.n);
       if (m.hasColors) {
         newCol
           ..add((c.r / c.n).round())
@@ -221,9 +245,14 @@ class MeshOptimizer {
       final a = remap[m.indices[t]];
       final b = remap[m.indices[t + 1]];
       final c = remap[m.indices[t + 2]];
-      if (a != b && b != c && a != c) newIdx..add(a)..add(b)..add(c);
+      if (a != b && b != c && a != c)
+        newIdx
+          ..add(a)
+          ..add(b)
+          ..add(c);
     }
     return MeshData(
+      extractionTruncated: m.extractionTruncated,
       positions: Float32List.fromList(newPos),
       indices: Uint32List.fromList(newIdx),
       colors: m.hasColors ? Uint8List.fromList(newCol) : null,
@@ -256,17 +285,28 @@ class MeshOptimizer {
       if (ni == null) {
         ni = newPos.length ~/ 3;
         used[old] = ni;
-        newPos..add(m.positions[old * 3])..add(m.positions[old * 3 + 1])..add(m.positions[old * 3 + 2]);
+        newPos
+          ..add(m.positions[old * 3])
+          ..add(m.positions[old * 3 + 1])
+          ..add(m.positions[old * 3 + 2]);
         if (m.hasColors) {
-          newCol..add(m.colors[old * 4])..add(m.colors[old * 4 + 1])..add(m.colors[old * 4 + 2])..add(m.colors[old * 4 + 3]);
+          newCol
+            ..add(m.colors[old * 4])
+            ..add(m.colors[old * 4 + 1])
+            ..add(m.colors[old * 4 + 2])
+            ..add(m.colors[old * 4 + 3]);
         }
         if (m.hasNormals) {
-          newNorm..add(m.normals[old * 3])..add(m.normals[old * 3 + 1])..add(m.normals[old * 3 + 2]);
+          newNorm
+            ..add(m.normals[old * 3])
+            ..add(m.normals[old * 3 + 1])
+            ..add(m.normals[old * 3 + 2]);
         }
       }
       out[i] = ni;
     }
     return MeshData(
+      extractionTruncated: m.extractionTruncated,
       positions: Float32List.fromList(newPos),
       indices: out,
       colors: m.hasColors ? Uint8List.fromList(newCol) : null,

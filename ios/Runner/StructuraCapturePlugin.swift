@@ -1,6 +1,7 @@
 import Foundation
 import Flutter
 import ARKit
+import AVFoundation
 
 /// iOS capture bridge — ARKit LiDAR Scene Reconstruction.
 ///
@@ -15,13 +16,34 @@ import ARKit
 ///
 /// Wiring: register in AppDelegate:
 ///   StructuraCapturePlugin.register(with: registrar(forPlugin: "Structura")!)
-@available(iOS 13.4, *)
+@available(iOS 14.0, *)
 final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   private var eventSink: FlutterEventSink?
   private var session: ARSession?
   private var meshAnchors: [UUID: ARMeshAnchor] = [:]
   private var frameCount = 0
+  private var recording = false
+  private var captureName = "Scan"
+  private var scanKind = "environment"
+  private var readyEmitted = false
+  private var captureStartedAt: TimeInterval?
+  private var lastProgressAt: TimeInterval = 0
+  private var depthFrameCount = 0
+  private var objectSizeMeters: Float?
+  private var objectCenter: SIMD3<Float>?
+  private var focusState = "auto"
+  private var lockedLensPosition: Float?
+  private var pendingFocusResult: FlutterResult?
+  private var focusOperation = 0
+  private var guidanceDistance: Float?
+  private var guidanceReference: Float?
+  private var guidancePoint: SIMD3<Float>?
+  private var guidanceUpdatedAt: TimeInterval = -1
+  private var guidanceSteadySince: TimeInterval = -1
+  private var guidancePrevious: Float = 0
+  private var guidanceState = "waiting"
+  private var lastGuidanceEventAt: TimeInterval = 0
 
   /// The most recent frame, kept so finish() can fuse a depth point cloud and, as
   /// a fallback, sample colors. Cleared on finish/cancel so we never pin buffers.
@@ -53,18 +75,73 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     switch call.method {
     case "querySupport":
       result(querySupport())
+    case "queryTorchSupport":
+      result(torchDevice()?.hasTorch == true)
+    case "setTorch":
+      do {
+        let enabled = (call.arguments as? [String: Any])?["enabled"] as? Bool ?? false
+        result(try setTorch(enabled))
+      } catch {
+        result(FlutterError(code: "torch_failed", message: error.localizedDescription, details: nil))
+      }
     case "start":
       start()
       result(nil)
+    case "startRecording":
+      guard !recording && pendingFocusResult == nil else {
+        result(FlutterError(code: "capture_busy", message: "ثبت در حال اجرا است.", details: nil)); return
+      }
+      let args = call.arguments as? [String: Any]
+      let kind = args?["scanKind"] as? String ?? (args?["objectSizeMeters"] == nil ? "environment" : "object")
+      guard kind == "environment" || kind == "object" else {
+        result(FlutterError(code: "head_not_supported", message: "اسکن کلاه نشانگردار هنوز برای iOS پیاده‌سازی و آزمایش نشده است.", details: nil))
+        return
+      }
+      scanKind = kind
+      captureName = "Scan"
+      objectSizeMeters = (args?["objectSizeMeters"] as? NSNumber).map { min(1, max(0.1, $0.floatValue)) }
+      objectCenter = nil
+      meshAnchors.removeAll()
+      keyframes.removeAll()
+      lastKeyframePosition = nil
+      frameCount = 0
+      depthFrameCount = 0
+      captureStartedAt = nil
+      beginRecording(result: result)
     case "pause":
+      _ = try? setTorch(false)
       session?.pause()
+      guidanceDistance = nil
+      if pendingFocusResult != nil { releaseRecordingFocus() }
+      if recording && lockedLensPosition != nil { focusState = "changed" }
       result(nil)
     case "resume":
       if let cfg = makeConfig() { session?.run(cfg) }
       result(nil)
     case "finish":
+      if objectSizeMeters != nil && objectCenter == nil {
+        result(FlutterError(code: "target_missing", message: "عمق مرکز جسم هنوز ثبت نشده است.", details: nil))
+        return
+      }
       result(finish())
+    case "prepareFinish":
+      _ = try? setTorch(false)
+      recording = false
+      session?.pause()
+      releaseRecordingFocus()
+      result("ios_pending")
+    case "setCaptureName":
+      let name = ((call.arguments as? [String: Any])?["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !name.isEmpty, name.utf16.count <= 80 else {
+        result(FlutterError(code: "capture_name_failed", message: "Enter a scan name (1–80 characters)", details: nil))
+        return
+      }
+      captureName = name
+      result(nil)
     case "cancel":
+      _ = try? setTorch(false)
+      recording = false
+      releaseRecordingFocus()
       session?.pause(); session = nil; meshAnchors.removeAll(); lastFrame = nil
       keyframes.removeAll(); lastKeyframePosition = nil
       result(nil)
@@ -76,7 +153,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   private func querySupport() -> [String: Any] {
     let hasLidar = ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh)
     if hasLidar {
-      return ["supported": true, "quality": "lidar"]
+      return ["supported": true, "quality": "lidar", "supportsHeadCapScanning": false]
     }
     // No LiDAR: ARKit can still world-track but won't give a real depth mesh.
     return [
@@ -86,8 +163,29 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     ]
   }
 
+  private func torchDevice() -> AVCaptureDevice? {
+    if #available(iOS 16.0, *) {
+      return ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera
+    }
+    return nil
+  }
+
+  private func setTorch(_ enabled: Bool) throws -> Bool {
+    guard session != nil, let device = torchDevice(), device.hasTorch,
+          device.isTorchModeSupported(enabled ? .on : .off) else {
+      throw NSError(domain: "StructuraTorch", code: 1,
+        userInfo: [NSLocalizedDescriptionKey: "Camera flash is not available"])
+    }
+    try device.lockForConfiguration()
+    defer { device.unlockForConfiguration() }
+    if enabled { try device.setTorchModeOn(level: 0.5) }
+    else { device.torchMode = .off }
+    return enabled
+  }
+
   private func makeConfig() -> ARWorldTrackingConfiguration? {
     let cfg = ARWorldTrackingConfiguration()
+    cfg.isAutoFocusEnabled = lockedLensPosition == nil
     // Prefer meshWithClassification — ARKit tags each face wall/floor/ceiling/
     // table/window/door/seat for FREE. That's the "well-defined, labelled" scan
     // (surfaced as named submeshes on export). Fall back to plain mesh if a device
@@ -114,24 +212,180 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let session: ARSession
     if let view = ArSessionBridge.sceneView {
       session = view.session
+      session.delegateQueue = .main
       view.session.delegate = self
       view.session.run(cfg, options: [.resetSceneReconstruction, .removeExistingAnchors])
     } else {
       session = ARSession()
+      session.delegateQueue = .main
       session.delegate = self
       session.run(cfg, options: [.resetSceneReconstruction, .removeExistingAnchors])
     }
     self.session = session
     self.frameCount = 0
+    self.recording = false
+    self.readyEmitted = false
+    self.captureStartedAt = nil
+    self.lastProgressAt = 0
+    self.depthFrameCount = 0
+    self.objectSizeMeters = nil
+    self.objectCenter = nil
     self.meshAnchors.removeAll()
     self.keyframes.removeAll()
     self.lastKeyframePosition = nil
+    self.focusState = "auto"
+    self.lockedLensPosition = nil
+    self.guidanceDistance = nil
+    self.guidanceReference = nil
+    self.guidancePoint = nil
+    self.guidanceUpdatedAt = -1
+    self.guidanceSteadySince = -1
+    self.guidanceState = "waiting"
+    self.lastGuidanceEventAt = 0
+  }
+
+  /// Preserve the actual preview lens position, rather than ARKit's default
+  /// fixed-focus plane. ARKit exposes its configurable primary device on iOS 16+.
+  private func beginRecording(result: @escaping FlutterResult) {
+    guard let session = session else {
+      result(FlutterError(code: "camera_not_ready", message: "دوربین هنوز آماده نیست.", details: nil)); return
+    }
+    guard let device = torchDevice(), device.isFocusModeSupported(.locked),
+          device.isLockingFocusWithCustomLensPositionSupported else {
+      focusState = "unavailable"
+      if let cfg = makeConfig() { session.run(cfg, options: [.resetSceneReconstruction, .removeExistingAnchors]) }
+      recording = true; lockGuidanceReference(); result(nil); return
+    }
+    guard !device.isAdjustingFocus else {
+      result(FlutterError(code: "focus_lock_failed", message: "گوشی را لحظه‌ای ثابت نگه دارید تا سوژه واضح شود؛ سپس ضبط را بزنید.", details: nil)); return
+    }
+    let lens = device.lensPosition
+    lockedLensPosition = lens; focusState = "locking"
+    pendingFocusResult = result; focusOperation += 1
+    let operation = focusOperation
+    if let cfg = makeConfig() { session.run(cfg, options: [.resetSceneReconstruction, .removeExistingAnchors]) }
+    do {
+      try device.lockForConfiguration()
+      device.setFocusModeLocked(lensPosition: lens) { [weak self] _ in
+        DispatchQueue.main.async {
+          guard let self = self, self.focusOperation == operation,
+                let done = self.pendingFocusResult else { return }
+          guard device.focusMode == .locked, !device.isAdjustingFocus,
+                abs(device.lensPosition - lens) < 0.01 else {
+            self.failFocusLock(); return
+          }
+          self.pendingFocusResult = nil; self.focusState = "locked"
+          self.recording = true; self.lockGuidanceReference(); done(nil)
+        }
+      }
+      device.unlockForConfiguration()
+    } catch { failFocusLock(); return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+      guard let self = self, self.focusOperation == operation, self.pendingFocusResult != nil else { return }
+      self.failFocusLock()
+    }
+  }
+
+  private func failFocusLock() {
+    let done = pendingFocusResult; pendingFocusResult = nil
+    releaseRecordingFocus()
+    if let cfg = makeConfig() { session?.run(cfg) }
+    done?(FlutterError(code: "focus_lock_failed", message: "قفل فوکوس تأیید نشد؛ سوژه را واضح در مرکز نگه دارید و دوباره ضبط را بزنید.", details: nil))
+  }
+
+  private func releaseRecordingFocus() {
+    focusOperation += 1
+    let done = pendingFocusResult; pendingFocusResult = nil
+    lockedLensPosition = nil; focusState = "auto"
+    if let device = torchDevice(), device.isFocusModeSupported(.continuousAutoFocus) {
+      do {
+        try device.lockForConfiguration(); device.focusMode = .continuousAutoFocus; device.unlockForConfiguration()
+      } catch { /* Camera may already have been released. */ }
+    }
+    done?(FlutterError(code: "focus_lock_cancelled", message: "ثبت لغو شد.", details: nil))
+  }
+
+  private func lockGuidanceReference() {
+    guard let distance = guidanceDistance, let frame = lastFrame,
+          frame.timestamp - guidanceUpdatedAt <= 0.7 else { return }
+    guidanceReference = distance
+    guidancePoint = measuredObjectCenter(frame: frame, guidance: true)
+    guidanceState = "good"
+  }
+
+  private var focusAllowsCapture: Bool { focusState == "locked" || focusState == "unavailable" }
+
+  private func updateGuidance(frame: ARFrame, tracking: Bool) {
+    if recording && focusState == "locked", let lens = lockedLensPosition {
+      if let device = torchDevice() {
+        if device.focusMode != .locked || device.isAdjustingFocus || abs(device.lensPosition - lens) >= 0.01 { focusState = "changed" }
+      } else { focusState = "changed" }
+    }
+    var targetVisible = true
+    if tracking, let point = measuredObjectCenter(frame: frame, guidance: true) {
+      if let target = guidancePoint, objectSizeMeters != nil {
+        targetVisible = simd_distance(point, target) <= (objectSizeMeters ?? 0.3) + 0.03
+      }
+      if targetVisible {
+        let c = frame.camera.transform.columns.3
+        let distance = simd_distance(point, SIMD3<Float>(c.x, c.y, c.z))
+        if guidanceDistance == nil || frame.timestamp - guidanceUpdatedAt > 0.7 {
+          guidanceDistance = distance; guidanceSteadySince = frame.timestamp
+        } else {
+          if abs(distance - guidancePrevious) > max(0.015, distance * 0.04) { guidanceSteadySince = frame.timestamp }
+          guidanceDistance = guidanceDistance! * 0.65 + distance * 0.35
+        }
+        guidancePrevious = distance; guidanceUpdatedAt = frame.timestamp
+        if recording && guidanceReference == nil && frame.timestamp - guidanceSteadySince >= 0.5 { lockGuidanceReference() }
+      } else { guidanceDistance = nil; guidanceSteadySince = -1 }
+    } else { guidanceDistance = nil; guidanceSteadySince = -1 }
+    if frame.timestamp - lastGuidanceEventAt < 0.2 { return }
+    lastGuidanceEventAt = frame.timestamp
+    let distance = guidanceDistance.flatMap { frame.timestamp - guidanceUpdatedAt <= 0.7 ? $0 : nil }
+    let tolerance = guidanceReference.map { max(0.025, $0 * 0.12) }
+    let lower = guidanceReference.map { max(0.08, $0 - tolerance!) }
+    let upper = guidanceReference.map { min(5, $0 + tolerance!) }
+    if !tracking { guidanceState = "trackingLost" }
+    else if !targetVisible { guidanceState = "targetLost" }
+    else if let distance = distance {
+      if let lower = lower, let upper = upper {
+        if guidanceState == "tooClose" && distance < lower + 0.008 { guidanceState = "tooClose" }
+        else if guidanceState == "tooFar" && distance > upper - 0.008 { guidanceState = "tooFar" }
+        else if distance < lower { guidanceState = "tooClose" }
+        else if distance > upper { guidanceState = "tooFar" }
+        else { guidanceState = "good" }
+      } else { guidanceState = "measuring" }
+    } else { guidanceState = "waiting" }
+    var event: [String: Any] = ["type": "guidance", "distanceState": guidanceState,
+      "focusState": focusState, "distanceStable": distance != nil && frame.timestamp - guidanceSteadySince >= 0.5]
+    if let distance = distance { event["distanceMeters"] = distance; event["distanceSource"] = "confidentSceneDepth" }
+    if let reference = guidanceReference { event["distanceReferenceMeters"] = reference }
+    if let lower = lower { event["distanceMinMeters"] = lower }
+    if let upper = upper { event["distanceMaxMeters"] = upper }
+    eventSink?(event)
   }
 
   // MARK: - ARSessionDelegate
 
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    self.lastFrame = frame
+    let trackingNormal: Bool
+    switch frame.camera.trackingState {
+    case .normal: trackingNormal = true
+    default: trackingNormal = false
+    }
+    if !readyEmitted && trackingNormal && frame.sceneDepth != nil {
+      readyEmitted = true
+      DispatchQueue.main.async { [weak self] in self?.eventSink?(["type": "ready"]) }
+    }
+    updateGuidance(frame: frame, tracking: trackingNormal)
+    guard recording && focusAllowsCapture else { return }
+    if trackingNormal && objectSizeMeters != nil && objectCenter == nil {
+      objectCenter = measuredObjectCenter(frame: frame)
+    }
+    if captureStartedAt == nil { captureStartedAt = frame.timestamp }
     frameCount += 1
+    if frame.sceneDepth != nil { depthFrameCount += 1 }
 
     // Keyframe ring: whenever the camera has travelled far enough since the last
     // keyframe, snapshot a ColorSampler for this pose. Sampled by DISTANCE (not
@@ -140,28 +394,36 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let camPos = SIMD3<Float>(frame.camera.transform.columns.3.x,
                               frame.camera.transform.columns.3.y,
                               frame.camera.transform.columns.3.z)
-    if shouldCaptureKeyframe(at: camPos) {
+    if trackingNormal && shouldCaptureKeyframe(at: camPos) {
       captureKeyframe(frame: frame, at: camPos)
     }
 
-    // throttle events ~6×/sec
-    if frameCount % 10 != 0 { return }
-    self.lastFrame = frame
-    let verts = meshAnchors.values.reduce(0) { $0 + $1.geometry.vertices.count }
+    // Same optional telemetry fields as Android; geometry stays STM1/STC1.
+    if frame.timestamp - lastProgressAt < 0.3 { return }
+    lastProgressAt = frame.timestamp
+    let verts = selectedVertexCount()
     let coverage = min(1.0, Double(meshAnchors.count) / 40.0)
-    eventSink?([
+    let elapsed = max(1.0, frame.timestamp - (captureStartedAt ?? frame.timestamp))
+    let status = !trackingNormal ? "trackingLost" :
+      (objectSizeMeters != nil && objectCenter == nil ? "targetWaiting" :
+        (frame.sceneDepth == nil ? "waitingForDepth" : "scanning"))
+    let event: [String: Any] = [
+      "type": "progress",
       "coverage": coverage,
       "frameCount": frameCount,
       "vertexCount": verts,
       "keyframes": keyframes.count,
-    ])
+      "depthFps": Double(depthFrameCount) / elapsed,
+      "status": status,
+    ]
+    DispatchQueue.main.async { [weak self] in self?.eventSink?(event) }
   }
 
   /// True when the camera has moved at least `keyframeSpacingMeters` from the last
   /// keyframe (or there is none yet).
   private func shouldCaptureKeyframe(at pos: SIMD3<Float>) -> Bool {
     guard let last = lastKeyframePosition else { return true }
-    return simd_distance(pos, last) >= keyframeSpacingMeters
+    return simd_distance(pos, last) >= (objectSizeMeters == nil ? keyframeSpacingMeters : 0.03)
   }
 
   /// Snapshot a posed color sampler for this frame, evicting the oldest when full
@@ -175,10 +437,12 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
   }
 
   func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+    guard recording && focusAllowsCapture else { return }
     for a in anchors { if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m } }
   }
 
   func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+    guard recording && focusAllowsCapture else { return }
     for a in anchors { if let m = a as? ARMeshAnchor { meshAnchors[m.identifier] = m } }
   }
 
@@ -188,7 +452,86 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
   // MARK: - Finalize → STM1 blob
 
+  private func insideObject(_ p: SIMD3<Float>) -> Bool {
+    guard let size = objectSizeMeters else { return true }
+    guard let center = objectCenter else { return false }
+    let delta = p - center
+    return abs(delta.x) <= size / 2 && abs(delta.y) <= size / 2 && abs(delta.z) <= size / 2
+  }
+
+  private func selectedVertexCount() -> Int {
+    if objectSizeMeters == nil {
+      return meshAnchors.values.reduce(0) { $0 + $1.geometry.vertices.count }
+    }
+    guard objectCenter != nil else { return 0 }
+    var count = 0
+    for anchor in meshAnchors.values {
+      let vertices = anchor.geometry.vertices
+      let ptr = vertices.buffer.contents().advanced(by: vertices.offset)
+      for i in 0..<vertices.count {
+        let v = ptr.advanced(by: i * vertices.stride).assumingMemoryBound(to: (Float, Float, Float).self).pointee
+        let world = anchor.transform * SIMD4<Float>(v.0, v.1, v.2, 1)
+        if insideObject(SIMD3<Float>(world.x, world.y, world.z)) { count += 1 }
+      }
+    }
+    return count
+  }
+
+  /// Only measured sceneDepth seeds the volume, never a plane behind the object.
+  private func measuredObjectCenter(frame: ARFrame, guidance: Bool = false) -> SIMD3<Float>? {
+    guard let depth = frame.sceneDepth, let confidence = depth.confidenceMap,
+          let view = ArSessionBridge.sceneView else { return nil }
+    let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+    let imagePoint = CGPoint(x: 0.5, y: 0.5).applying(
+      frame.displayTransform(for: orientation, viewportSize: view.bounds.size).inverted())
+    guard imagePoint.x.isFinite, imagePoint.y.isFinite,
+          (0...1).contains(imagePoint.x), (0...1).contains(imagePoint.y) else { return nil }
+    let map = depth.depthMap
+    let w = CVPixelBufferGetWidth(map), h = CVPixelBufferGetHeight(map)
+    guard w > 0, h > 0, CVPixelBufferGetWidth(confidence) == w,
+          CVPixelBufferGetHeight(confidence) == h else { return nil }
+    let x = min(w - 1, max(0, Int(imagePoint.x * CGFloat(w))))
+    let y = min(h - 1, max(0, Int(imagePoint.y * CGFloat(h))))
+    CVPixelBufferLockBaseAddress(map, .readOnly)
+    CVPixelBufferLockBaseAddress(confidence, .readOnly)
+    defer {
+      CVPixelBufferUnlockBaseAddress(map, .readOnly)
+      CVPixelBufferUnlockBaseAddress(confidence, .readOnly)
+    }
+    guard let db = CVPixelBufferGetBaseAddress(map), let cb = CVPixelBufferGetBaseAddress(confidence) else { return nil }
+    let dr = CVPixelBufferGetBytesPerRow(map), cr = CVPixelBufferGetBytesPerRow(confidence)
+    var values: [Float] = []
+    var central: [Float] = []
+    for row in max(0, y - 3)...min(h - 1, y + 3) {
+      let d = db.advanced(by: row * dr).assumingMemoryBound(to: Float.self)
+      let c = cb.advanced(by: row * cr).assumingMemoryBound(to: UInt8.self)
+      for col in max(0, x - 3)...min(w - 1, x + 3) {
+        if c[col] >= (guidance ? 2 : 1) && d[col].isFinite &&
+            d[col] >= (guidance ? 0.08 : 0.2) && d[col] <= (guidance ? 5 : 2) {
+          values.append(d[col])
+          if abs(row - y) <= 1 && abs(col - x) <= 1 { central.append(d[col]) }
+        }
+      }
+    }
+    let total = (min(h - 1, y + 3) - max(0, y - 3) + 1) * (min(w - 1, x + 3) - max(0, x - 3) + 1)
+    guard values.count >= (guidance ? max(9, total / 3) : 5) else { return nil }
+    values.sort()
+    let z = values[values.count / 2]
+    guard values[values.count * 3 / 4] - values[values.count / 4] <= (guidance ? max(0.015, z * 0.04) : 0.05) else { return nil }
+    if guidance && central.filter({ abs($0 - z) <= max(0.015, z * 0.04) }).count < 3 { return nil }
+    let camera = frame.camera
+    let k = camera.intrinsics
+    let sx = Float(w) / Float(camera.imageResolution.width)
+    let sy = Float(h) / Float(camera.imageResolution.height)
+    let px = (Float(x) - k[2][0] * sx) * z / (k[0][0] * sx)
+    let py = (k[2][1] * sy - Float(y)) * z / (k[1][1] * sy)
+    let world = camera.transform * SIMD4<Float>(px, py, -z, 1)
+    return SIMD3<Float>(world.x, world.y, world.z)
+  }
+
   private func finish() -> [String: Any] {
+    _ = try? setTorch(false)
+    recording = false
     // Color mesh verts from the WHOLE keyframe ring (each vertex gets the best
     // view that saw it), not just the last frame — so the entire space is colored,
     // not only the final field of view. Falls back to lastFrame if no keyframes.
@@ -197,12 +540,16 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let meshBlob = fuseMeshToBlob(samplers: samplers)
     let cloudBlob = lastFrame.flatMap { fuseCloudToBlob(frame: $0) }
     session?.pause()
+    releaseRecordingFocus()
     let id = UUID().uuidString
     session = nil
     var result: [String: Any] = [
       "id": id,
+      "name": captureName,
       "quality": "lidar",
+      "scanKind": scanKind,
       "gravityAligned": true, // ARKit world Y is gravity-aligned
+      "objectSizeMeters": objectSizeMeters ?? 0,
       "mesh": FlutterStandardTypedData(bytes: meshBlob),
     ]
     if let cloudBlob { result["pointCloud"] = FlutterStandardTypedData(bytes: cloudBlob) }
@@ -223,7 +570,6 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     var normals: [Float] = []
     var colors: [UInt8] = []
     var indices: [UInt32] = []
-    var base: UInt32 = 0
     let wantColor = !samplers.isEmpty
 
     for anchor in meshAnchors.values {
@@ -235,11 +581,14 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
 
       let vPtr = vBuf.buffer.contents().advanced(by: vBuf.offset)
       let nPtr = nBuf.buffer.contents().advanced(by: nBuf.offset)
+      var remap = [Int](repeating: -1, count: vCount)
 
       for i in 0..<vCount {
         let v = vPtr.advanced(by: i * vBuf.stride)
           .assumingMemoryBound(to: (Float, Float, Float).self).pointee
         let world = transform * SIMD4<Float>(v.0, v.1, v.2, 1)
+        if !insideObject(SIMD3<Float>(world.x, world.y, world.z)) { continue }
+        remap[i] = positions.count / 3
         positions.append(world.x); positions.append(world.y); positions.append(world.z)
 
         let n = nPtr.advanced(by: i * nBuf.stride)
@@ -259,12 +608,17 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       let faces = geo.faces
       let idxPtr = faces.buffer.contents()
       let idxCount = faces.count * faces.indexCountPerPrimitive
-      for i in 0..<idxCount {
-        let idx = idxPtr.advanced(by: i * faces.bytesPerIndex)
-          .assumingMemoryBound(to: UInt32.self).pointee
-        indices.append(base + idx)
+      func faceIndex(_ i: Int) -> UInt32 {
+        let p = idxPtr.advanced(by: i * faces.bytesPerIndex)
+        return faces.bytesPerIndex == 2 ? UInt32(p.assumingMemoryBound(to: UInt16.self).pointee)
+          : p.assumingMemoryBound(to: UInt32.self).pointee
       }
-      base += UInt32(vCount)
+      for i in Swift.stride(from: 0, to: idxCount, by: 3) {
+        let a = faceIndex(i), b = faceIndex(i + 1), c = faceIndex(i + 2)
+        if remap[Int(a)] >= 0 && remap[Int(b)] >= 0 && remap[Int(c)] >= 0 {
+          indices.append(UInt32(remap[Int(a)])); indices.append(UInt32(remap[Int(b)])); indices.append(UInt32(remap[Int(c)]))
+        }
+      }
     }
 
     return encodeStm1(positions: positions, normals: normals,
@@ -366,9 +720,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
         if confRaw < 1 { continue }
         // pixel → camera-space point (camera looks down -Z)
         let px = (Float(x) - cx) / fx
-        let py = (Float(y) - cy) / fy
+        let py = (cy - Float(y)) / fy
         let camPt = SIMD4<Float>(px * z, py * z, -z, 1)
         let world = viewToWorld * camPt
+        if !insideObject(SIMD3<Float>(world.x, world.y, world.z)) { continue }
         positions.append(world.x); positions.append(world.y); positions.append(world.z)
 
         let rgb = sampler.color(atWorld: SIMD3<Float>(world.x, world.y, world.z))
@@ -433,13 +788,16 @@ final class ColorSampler {
     self.cameraPositionWorld = SIMD3<Float>(cam.transform.columns.3.x,
                                             cam.transform.columns.3.y,
                                             cam.transform.columns.3.z)
-    // Capture the projection as a closure over an immutable copy of camera state,
-    // so keyframes don't reference the ARFrame.
-    let camCopy = cam
+    // Project into the native CPU image, matching the copied Y/CbCr planes.
+    // A portrait display projection would rotate/crop those landscape pixels.
+    let worldToCamera = simd_inverse(cam.transform)
+    let intrinsics = cam.intrinsics
     self.projectPoint = { p in
-      let pt = camCopy.projectPoint(p, orientation: .portrait, viewportSize: res)
-      let u = Float(pt.x) / Float(res.width)
-      let v = Float(pt.y) / Float(res.height)
+      let cameraPoint = worldToCamera * SIMD4<Float>(p.x, p.y, p.z, 1)
+      let z = -cameraPoint.z
+      guard z > 0 else { return nil }
+      let u = (intrinsics[0][0] * cameraPoint.x / z + intrinsics[2][0]) / Float(res.width)
+      let v = (intrinsics[2][1] - intrinsics[1][1] * cameraPoint.y / z) / Float(res.height)
       if u < 0 || u > 1 || v < 0 || v > 1 { return nil }
       return CGPoint(x: CGFloat(u), y: CGFloat(v))
     }
@@ -514,7 +872,7 @@ final class ColorSampler {
   }
 }
 
-@available(iOS 13.4, *)
+@available(iOS 14.0, *)
 extension StructuraCapturePlugin: FlutterStreamHandler {
   func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
     self.eventSink = events

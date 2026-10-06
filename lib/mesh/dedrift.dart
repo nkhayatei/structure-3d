@@ -1,8 +1,6 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:vector_math/vector_math_64.dart';
-
 import '../model/scan.dart';
 
 /// dedrift — detect and fix the "two toilets" problem.
@@ -36,7 +34,8 @@ class DeDrift {
       final ix = ((m.positions[v * 3] - min.x) * inv).floor();
       final iy = ((m.positions[v * 3 + 1] - min.y) * inv).floor();
       final iz = ((m.positions[v * 3 + 2] - min.z) * inv).floor();
-      occupied.add((ix & 0x1FFFFF) | ((iy & 0x1FFFFF) << 21) | ((iz & 0x1FFFFF) << 42));
+      occupied.add(
+          (ix & 0x1FFFFF) | ((iy & 0x1FFFFF) << 21) | ((iz & 0x1FFFFF) << 42));
     }
     return m.vertexCount / math.max(1, occupied.length);
   }
@@ -60,17 +59,26 @@ class DeDrift {
       final ix = ((x - min.x) * inv).floor();
       final iy = ((y - min.y) * inv).floor();
       final iz = ((z - min.z) * inv).floor();
-      return (ix & 0x1FFFFF) | ((iy & 0x1FFFFF) << 21) | ((iz & 0x1FFFFF) << 42);
+      return (ix & 0x1FFFFF) |
+          ((iy & 0x1FFFFF) << 21) |
+          ((iz & 0x1FFFFF) << 42);
     }
 
     // accumulate a single averaged vertex per cell (position + colour)
     final acc = <int, _Acc>{};
     for (var v = 0; v < m.vertexCount; v++) {
-      final x = m.positions[v * 3], y = m.positions[v * 3 + 1], z = m.positions[v * 3 + 2];
+      final x = m.positions[v * 3],
+          y = m.positions[v * 3 + 1],
+          z = m.positions[v * 3 + 2];
       final a = acc.putIfAbsent(key(x, y, z), () => _Acc());
-      a.n++; a.x += x; a.y += y; a.z += z;
+      a.n++;
+      a.x += x;
+      a.y += y;
+      a.z += z;
       if (m.hasColors) {
-        a.r += m.colors[v * 4]; a.g += m.colors[v * 4 + 1]; a.b += m.colors[v * 4 + 2];
+        a.r += m.colors[v * 4];
+        a.g += m.colors[v * 4 + 1];
+        a.b += m.colors[v * 4 + 2];
       }
     }
 
@@ -82,22 +90,43 @@ class DeDrift {
     for (final e in acc.entries) {
       cellIndex[e.key] = ni++;
       final a = e.value;
-      newPos..add(a.x / a.n)..add(a.y / a.n)..add(a.z / a.n);
+      newPos
+        ..add(a.x / a.n)
+        ..add(a.y / a.n)
+        ..add(a.z / a.n);
       if (m.hasColors) {
-        newCol..add((a.r / a.n).round())..add((a.g / a.n).round())..add((a.b / a.n).round())..add(255);
+        newCol
+          ..add((a.r / a.n).round())
+          ..add((a.g / a.n).round())
+          ..add((a.b / a.n).round())
+          ..add(255);
       }
     }
 
     // remap triangles, dropping any that collapse within a cell
     final newIdx = <int>[];
     for (var t = 0; t < m.indices.length; t += 3) {
-      final ia = cellIndex[key(m.positions[m.indices[t] * 3], m.positions[m.indices[t] * 3 + 1], m.positions[m.indices[t] * 3 + 2])]!;
-      final ib = cellIndex[key(m.positions[m.indices[t + 1] * 3], m.positions[m.indices[t + 1] * 3 + 1], m.positions[m.indices[t + 1] * 3 + 2])]!;
-      final ic = cellIndex[key(m.positions[m.indices[t + 2] * 3], m.positions[m.indices[t + 2] * 3 + 1], m.positions[m.indices[t + 2] * 3 + 2])]!;
-      if (ia != ib && ib != ic && ia != ic) newIdx..add(ia)..add(ib)..add(ic);
+      final ia = cellIndex[key(
+          m.positions[m.indices[t] * 3],
+          m.positions[m.indices[t] * 3 + 1],
+          m.positions[m.indices[t] * 3 + 2])]!;
+      final ib = cellIndex[key(
+          m.positions[m.indices[t + 1] * 3],
+          m.positions[m.indices[t + 1] * 3 + 1],
+          m.positions[m.indices[t + 1] * 3 + 2])]!;
+      final ic = cellIndex[key(
+          m.positions[m.indices[t + 2] * 3],
+          m.positions[m.indices[t + 2] * 3 + 1],
+          m.positions[m.indices[t + 2] * 3 + 2])]!;
+      if (ia != ib && ib != ic && ia != ic)
+        newIdx
+          ..add(ia)
+          ..add(ib)
+          ..add(ic);
     }
 
     return MeshData(
+      extractionTruncated: m.extractionTruncated,
       positions: Float32List.fromList(newPos),
       indices: Uint32List.fromList(newIdx),
       colors: m.hasColors ? Uint8List.fromList(newCol) : null,
@@ -105,8 +134,8 @@ class DeDrift {
   }
 
   /// The honest report the UI shows: how doubled, and what a merge would do.
-  static DriftReport analyze(MeshData m) {
-    final ratio = overlapRatio(m);
+  static DriftReport analyze(MeshData m, {double voxel = 0.05}) {
+    final ratio = overlapRatio(m, voxel: voxel);
     return DriftReport(
       overlapRatio: ratio,
       doubled: ratio >= 1.4,
@@ -116,7 +145,10 @@ class DeDrift {
 }
 
 class DriftReport {
-  DriftReport({required this.overlapRatio, required this.doubled, required this.vertexCount});
+  DriftReport(
+      {required this.overlapRatio,
+      required this.doubled,
+      required this.vertexCount});
   final double overlapRatio;
   final bool doubled;
   final int vertexCount;

@@ -1,12 +1,15 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:vector_math/vector_math_64.dart' as vm;
 
 import '../model/scan.dart';
 import 'camera_math.dart';
+import 'surface_rasterizer.dart';
 
 /// How the mesh is drawn in [MeshView].
 enum ShadeMode { solid, wireframe, points, heatmap }
@@ -16,7 +19,7 @@ extension ShadeModeLabel on ShadeMode {
         ShadeMode.solid => 'Solid',
         ShadeMode.wireframe => 'Wire',
         ShadeMode.points => 'Points',
-        ShadeMode.heatmap => 'Confidence',
+        ShadeMode.heatmap => 'Height',
       };
   IconData get icon => switch (this) {
         ShadeMode.solid => Icons.view_in_ar,
@@ -26,11 +29,38 @@ extension ShadeModeLabel on ShadeMode {
       };
 }
 
+/// Start from an actually captured camera bearing instead of an arbitrary
+/// world direction that may expose the unobserved backside of an open scan.
+({double yaw, double pitch}) initialSurfaceOrbit(Scan scan) {
+  final report = scan.reconstructionReport;
+  final camera = report?['previewCameraPosition'];
+  final target = report?['center'];
+  if (camera is List &&
+      target is List &&
+      camera.length == 3 &&
+      target.length == 3 &&
+      [...camera, ...target].every((v) => v is num && v.isFinite)) {
+    final direction = vm.Vector3(
+        (camera[0] as num).toDouble() - (target[0] as num).toDouble(),
+        (camera[1] as num).toDouble() - (target[1] as num).toDouble(),
+        (camera[2] as num).toDouble() - (target[2] as num).toDouble());
+    if (direction.length > 1e-6) {
+      return (
+        yaw: math.atan2(direction.x, direction.z),
+        pitch: math
+            .asin((direction.y / direction.length).clamp(-1, 1))
+            .clamp(-math.pi / 2 + .05, math.pi / 2 - .05)
+      );
+    }
+  }
+  return (yaw: .6, pitch: .5);
+}
+
 /// An interactive, dependency-light 3D view of a scan.
 ///
 /// This is a **software renderer** (CustomPainter): it projects the mesh through
-/// an orbit camera, depth-sorts the triangles (painter's algorithm), and shades
-/// them with a simple headlight lambert. No GL plugin, no platform texture — so
+/// an orbit camera. Solid surfaces use a pixel depth buffer in a background
+/// isolate; wireframes use canvas edges. No platform-specific GPU plugin, so
 /// it runs identically on iOS + Android + the simulator, and a
 /// `RepaintBoundary → toImage` gives us the Photos render for free.
 ///
@@ -50,7 +80,7 @@ class MeshView extends StatefulWidget {
   final Color background;
 
   /// Above this, solid/wire fall back to point rendering for responsiveness.
-  static const int maxTrianglesForSolid = 60000;
+  static const int maxTrianglesForSolid = 200000;
 
   @override
   State<MeshView> createState() => _MeshViewState();
@@ -70,6 +100,26 @@ class _MeshViewState extends State<MeshView> {
   double _startYaw = 0, _startPitch = 0, _startDist = 0;
   vm.Vector2 _startPan = vm.Vector2.zero();
   Offset _lastFocal = Offset.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    final orbit = initialSurfaceOrbit(widget.scan);
+    _yaw = orbit.yaw;
+    _pitch = orbit.pitch;
+  }
+
+  @override
+  void didUpdateWidget(MeshView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scan.id != widget.scan.id) {
+      final orbit = initialSurfaceOrbit(widget.scan);
+      _yaw = orbit.yaw;
+      _pitch = orbit.pitch;
+      _distance = 1;
+      _pan = vm.Vector2.zero();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -92,8 +142,10 @@ class _MeshViewState extends State<MeshView> {
             // one finger → orbit
             final dp = d.localFocalPoint - _lastFocal;
             _yaw = _startYaw + dp.dx * 0.01;
-            _pitch = (_startPitch + dp.dy * 0.01)
-                .clamp(-math.pi / 2 + 0.05, math.pi / 2 - 0.05);
+            _pitch = (_startPitch + dp.dy * 0.01).clamp(
+              -math.pi / 2 + 0.05,
+              math.pi / 2 - 0.05,
+            );
           }
         });
       },
@@ -102,8 +154,8 @@ class _MeshViewState extends State<MeshView> {
         child: Stack(
           children: [
             Positioned.fill(
-              child: CustomPaint(
-                painter: _MeshPainter(
+              child: Builder(builder: (context) {
+                final painter = _MeshPainter(
                   scan: widget.scan,
                   mode: widget.mode,
                   yaw: _yaw,
@@ -111,8 +163,16 @@ class _MeshViewState extends State<MeshView> {
                   distance: _distance,
                   pan: _pan,
                   background: widget.background,
-                ),
-              ),
+                );
+                final surface = widget.mode == ShadeMode.solid ||
+                    widget.mode == ShadeMode.heatmap;
+                return surface &&
+                        !widget.scan.mesh.isEmpty &&
+                        widget.scan.mesh.triangleCount <=
+                            MeshView.maxTrianglesForSolid
+                    ? _DepthSurface(painter: painter)
+                    : CustomPaint(painter: painter);
+              }),
             ),
             Positioned(
               bottom: 12,
@@ -137,8 +197,119 @@ class _MeshViewState extends State<MeshView> {
   }
 }
 
+/// Keep one raster task in flight and coalesce gesture updates. The expensive
+/// pixel/depth work never blocks Flutter's UI isolate.
+class _DepthSurface extends StatefulWidget {
+  const _DepthSurface({required this.painter});
+  final _MeshPainter painter;
+  @override
+  State<_DepthSurface> createState() => _DepthSurfaceState();
+}
+
+class _DepthSurfaceState extends State<_DepthSurface> {
+  ui.Image? _image;
+  _MeshPainter? _displayed;
+  (_MeshPainter, Size)? _pending;
+  (_MeshPainter, Size)? _last;
+  bool _running = false;
+  Object? _error;
+
+  void _queue(_MeshPainter painter, Size size) {
+    if (size.isEmpty) return;
+    final last = _last;
+    if (last != null && last.$2 == size && !painter.shouldRepaint(last.$1))
+      return;
+    _last = (painter, size);
+    _pending = (painter, size);
+    if (_running) return;
+    _running = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _render());
+  }
+
+  Future<void> _render() async {
+    while (mounted && _pending != null) {
+      final (painter, size) = _pending!;
+      _pending = null;
+      try {
+        final scale = math.min(1.5, 720 / math.max(size.width, size.height));
+        final width = math.max(1, (size.width * scale).round());
+        final height = math.max(1, (size.height * scale).round());
+        final bytes = await compute(
+            rasterizeSurface,
+            SurfaceFrameRequest(
+                painter.scan.mesh,
+                width,
+                height,
+                painter.yaw,
+                painter.pitch,
+                painter.distance,
+                painter.pan.x,
+                painter.pan.y,
+                painter.mode == ShadeMode.heatmap));
+        final image = await _rgbaImage(bytes, width, height);
+        if (!mounted) {
+          image.dispose();
+          break;
+        }
+        final old = _image;
+        setState(() {
+          _image = image;
+          _displayed = painter;
+          _error = null;
+        });
+        old?.dispose();
+      } catch (error) {
+        if (mounted) setState(() => _error = error);
+      }
+    }
+    _running = false;
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, constraints) {
+        final size = constraints.biggest;
+        _queue(widget.painter, size);
+        final painter = _displayed;
+        if (_error != null)
+          return const Center(
+              child: Text('نمایش سطح کامل نشد؛ دوباره مدل را باز کنید.'));
+        if (painter == null)
+          return ColoredBox(
+              color: widget.painter.background,
+              child: const Center(child: CircularProgressIndicator()));
+        return CustomPaint(
+            painter: _MeshPainter(
+                scan: painter.scan,
+                mode: painter.mode,
+                yaw: painter.yaw,
+                pitch: painter.pitch,
+                distance: painter.distance,
+                pan: painter.pan,
+                background: painter.background,
+                surfaceImage: _image));
+      });
+
+  @override
+  void dispose() {
+    _image?.dispose();
+    super.dispose();
+  }
+}
+
+Future<ui.Image> _rgbaImage(Uint8List bytes, int width, int height) {
+  final completer = Completer<ui.Image>();
+  ui.decodeImageFromPixels(
+      bytes, width, height, ui.PixelFormat.rgba8888, completer.complete);
+  return completer.future;
+}
+
 class _ViewSnapButtons extends StatelessWidget {
-  const _ViewSnapButtons({required this.currentYaw, required this.currentPitch, required this.onSnap});
+  const _ViewSnapButtons({
+    required this.currentYaw,
+    required this.currentPitch,
+    required this.onSnap,
+  });
   final double currentYaw;
   final double currentPitch;
   final void Function(double yaw, double pitch) onSnap;
@@ -150,7 +321,7 @@ class _ViewSnapButtons extends StatelessWidget {
       double dy = (currentYaw - y) % (math.pi * 2);
       if (dy > math.pi) dy -= math.pi * 2;
       if (dy < -math.pi) dy += math.pi * 2;
-      
+
       final isActive = dy.abs() < 0.05 && (currentPitch - p).abs() < 0.05;
 
       return InkWell(
@@ -160,26 +331,30 @@ class _ViewSnapButtons extends StatelessWidget {
           alignment: Alignment.center,
           padding: const EdgeInsets.symmetric(vertical: 6),
           decoration: BoxDecoration(
-            color: isActive ? const Color(0xFF4CC2FF) : Colors.black.withOpacity(0.6),
+            color: isActive
+                ? const Color(0xFF4CC2FF)
+                : Colors.black.withOpacity(0.6),
             borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: isActive ? Colors.transparent : Colors.white24),
+            border: Border.all(
+              color: isActive ? Colors.transparent : Colors.white24,
+            ),
           ),
           child: Text(
-            label, 
+            label,
             style: TextStyle(
-              fontSize: 9, 
-              fontWeight: FontWeight.bold, 
-              color: isActive ? Colors.black : Colors.white
-            )
+              fontSize: 9,
+              fontWeight: FontWeight.bold,
+              color: isActive ? Colors.black : Colors.white,
+            ),
           ),
         ),
       );
     }
-    
+
     final pi = math.pi;
     final topPitch = pi / 2 - 0.05;
     final botPitch = -pi / 2 + 0.05;
-    
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.end,
@@ -210,8 +385,8 @@ class _ViewSnapButtons extends StatelessWidget {
   }
 }
 
-/// The software rasterizer. Kept as a plain painter so it can be reused for the
-/// off-screen render (Photos snapshot) with a fixed camera.
+/// Canvas overlays, wireframes and points. Solid frames arrive from the depth
+/// rasterizer, also used for off-screen Photos snapshots.
 class _MeshPainter extends CustomPainter {
   _MeshPainter({
     required this.scan,
@@ -221,6 +396,7 @@ class _MeshPainter extends CustomPainter {
     required this.distance,
     required this.pan,
     required this.background,
+    this.surfaceImage,
   });
 
   final Scan scan;
@@ -228,6 +404,7 @@ class _MeshPainter extends CustomPainter {
   final double yaw, pitch, distance;
   final vm.Vector2 pan;
   final Color background;
+  final ui.Image? surfaceImage;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -239,9 +416,8 @@ class _MeshPainter extends CustomPainter {
     }
 
     // Fit: centre on the model and frame it by its bounding radius.
-    final (bmin, bmax) = m.isEmpty
-        ? _cloudBounds(scan.pointCloud!)
-        : m.bounds();
+    final (bmin, bmax) =
+        m.isEmpty ? _cloudBounds(scan.pointCloud!) : m.bounds();
     final center = (bmin + bmax) * 0.5;
     final radius = math.max(1e-3, (bmax - bmin).length * 0.5);
 
@@ -254,15 +430,19 @@ class _MeshPainter extends CustomPainter {
     final camDist = fitDist / distance.clamp(0.3, 6.0);
     final eye = center +
         vm.Vector3(
-          math.cos(pitch) * math.sin(yaw),
-          math.sin(pitch),
-          math.cos(pitch) * math.cos(yaw),
-        ) *
+              math.cos(pitch) * math.sin(yaw),
+              math.sin(pitch),
+              math.cos(pitch) * math.cos(yaw),
+            ) *
             camDist;
     final view = CameraMath.lookAt(eye, center, vm.Vector3(0, 1, 0));
-    final proj =
-        CameraMath.perspective(fovY, aspect, camDist * 0.01, camDist * 4 + radius * 4);
-    final mvp = proj * view;
+    final proj = CameraMath.perspective(
+      fovY,
+      aspect,
+      camDist * 0.01,
+      camDist * 4 + radius * 4,
+    );
+    final mvp = proj.multiplied(view);
 
     // light comes from just above the camera (a headlight)
     final lightDir = (center - eye).normalized();
@@ -287,19 +467,37 @@ class _MeshPainter extends CustomPainter {
 
     if (mode == ShadeMode.points || m.isEmpty || forcePoints) {
       if (scan.pointCloud != null && !scan.pointCloud!.isEmpty) {
-        _paintPointsFast(canvas, scan.pointCloud!, mvp, w, h, panPx, mode, center, radius);
+        _paintPointsFast(
+          canvas,
+          scan.pointCloud!,
+          mvp,
+          w,
+          h,
+          panPx,
+          mode,
+          center,
+          radius,
+        );
       } else {
         _paintPoints(canvas, m, null, project);
       }
-      if (forcePoints && mode != ShadeMode.points) {
-        _hint(canvas, size, 'Large mesh — showing points. Optimize to view solid.');
-      }
+    } else if (surfaceImage != null) {
+      final image = surfaceImage!;
+      canvas.drawImageRect(
+          image,
+          Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+          Offset.zero & size,
+          Paint()..filterQuality = FilterQuality.medium);
     } else {
       _paintTriangles(canvas, m, mvp, lightDir, project, w, h);
     }
-    
+
     // Draw professional 3D axis indicator in the bottom-left corner
     _drawAxis(canvas, size, yaw, pitch);
+    if (forcePoints && mode != ShadeMode.points) {
+      _hint(canvas, size,
+          'مدل بزرگ است؛ پیش‌نمایش به صورت نقاط نمایش داده می‌شود');
+    }
   }
 
   // ── triangle rasterization via painter's algorithm ──────────────────────────
@@ -322,7 +520,9 @@ class _MeshPainter extends CustomPainter {
     final depth = Float32List(count);
 
     for (var t = 0; t < count; t++) {
-      final ia = m.indices[t * 3], ib = m.indices[t * 3 + 1], ic = m.indices[t * 3 + 2];
+      final ia = m.indices[t * 3],
+          ib = m.indices[t * 3 + 1],
+          ic = m.indices[t * 3 + 2];
       final az = _vertZ(m, ia, mvp);
       final bz = _vertZ(m, ib, mvp);
       final cz = _vertZ(m, ic, mvp);
@@ -331,31 +531,38 @@ class _MeshPainter extends CustomPainter {
     order.sort((a, b) => depth[b].compareTo(depth[a])); // far → near
 
     final fill = Paint()..style = PaintingStyle.fill;
+    final projected = Float32List(count * 6);
+    final shaded = Int32List(count * 3);
+    var drawn = 0;
+    final (minimum, maximum) = m.bounds();
+    final heightRange = math.max(1e-9, maximum.y - minimum.y);
     final stroke = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = 0.6
       ..color = const Color(0xFF4CC2FF).withOpacity(0.55);
 
     for (final t in order) {
-      final ia = m.indices[t * 3], ib = m.indices[t * 3 + 1], ic = m.indices[t * 3 + 2];
+      final ia = m.indices[t * 3],
+          ib = m.indices[t * 3 + 1],
+          ic = m.indices[t * 3 + 2];
       final pa = _vert(m, ia), pb = _vert(m, ib), pc = _vert(m, ic);
       final sa = project(pa);
       final sb = project(pb);
       final sc = project(pc);
       if (sa == null || sb == null || sc == null) continue;
 
-      // back-face cull in screen space (signed area)
-      final area = (sb.dx - sa.dx) * (sc.dy - sa.dy) -
-          (sc.dx - sa.dx) * (sb.dy - sa.dy);
-      if (area <= 0) continue;
-
-      final path = Path()
-        ..moveTo(sa.dx, sa.dy)
-        ..lineTo(sb.dx, sb.dy)
-        ..lineTo(sc.dx, sc.dy)
-        ..close();
+      // Captured surfaces can be open or have inconsistent winding. Render
+      // both sides so orbiting the scan does not hide the observed geometry.
+      final area =
+          (sb.dx - sa.dx) * (sc.dy - sa.dy) - (sc.dx - sa.dx) * (sb.dy - sa.dy);
+      if (area.abs() < 1e-6) continue;
 
       if (wire) {
+        final path = Path()
+          ..moveTo(sa.dx, sa.dy)
+          ..lineTo(sb.dx, sb.dy)
+          ..lineTo(sc.dx, sc.dy)
+          ..close();
         canvas.drawPath(path, stroke);
         continue;
       }
@@ -363,23 +570,57 @@ class _MeshPainter extends CustomPainter {
       // face normal (world) → lambert with the headlight
       final n = (pb - pa).cross(pc - pa);
       final nl = n.length;
-      final lambert = nl < 1e-9 ? 0.5 : (0.35 + 0.65 * (n.dot(lightDir) / nl).abs());
-
-      Color base;
-      if (heat) {
-        base = _heatColor(scan, ia, ib, ic);
-      } else if (m.hasColors) {
-        base = _avgVertexColor(m, ia, ib, ic);
-      } else {
-        base = const Color(0xFFBFC7D2);
+      // Interpolate measured vertex colours and smooth normals across each
+      // triangle. Batch the sorted triangles into one canvas draw call.
+      for (final corner in [(ia, sa), (ib, sb), (ic, sc)]) {
+        final (vertex, screen) = corner;
+        var normal = n;
+        if (m.hasNormals) {
+          normal = vm.Vector3(
+            m.normals[vertex * 3],
+            m.normals[vertex * 3 + 1],
+            m.normals[vertex * 3 + 2],
+          );
+        }
+        final length = m.hasNormals ? normal.length : nl;
+        final lambert = length < 1e-9
+            ? .5
+            : .35 + .65 * (normal.dot(lightDir) / length).abs();
+        final Color base;
+        if (heat) {
+          final height =
+              ((m.positions[vertex * 3 + 1] - minimum.y) / heightRange).clamp(
+            0.0,
+            1.0,
+          );
+          base = HSVColor.fromAHSV(1, 240 * (1 - height), 1, 1).toColor();
+        } else if (m.hasColors) {
+          base = Color.fromARGB(
+            255,
+            m.colors[vertex * 4],
+            m.colors[vertex * 4 + 1],
+            m.colors[vertex * 4 + 2],
+          );
+        } else {
+          base = const Color(0xFFBFC7D2);
+        }
+        projected[drawn * 2] = screen.dx;
+        projected[drawn * 2 + 1] = screen.dy;
+        shaded[drawn++] = Color.fromARGB(
+          255,
+          (base.red * lambert).clamp(0, 255).toInt(),
+          (base.green * lambert).clamp(0, 255).toInt(),
+          (base.blue * lambert).clamp(0, 255).toInt(),
+        ).value;
       }
-      fill.color = Color.fromARGB(
-        255,
-        (base.red * lambert).clamp(0, 255).toInt(),
-        (base.green * lambert).clamp(0, 255).toInt(),
-        (base.blue * lambert).clamp(0, 255).toInt(),
+    }
+    if (!wire && drawn > 0) {
+      final vertices = ui.Vertices.raw(
+        ui.VertexMode.triangles,
+        Float32List.sublistView(projected, 0, drawn * 2),
+        colors: Int32List.sublistView(shaded, 0, drawn),
       );
-      canvas.drawPath(path, fill);
+      canvas.drawVertices(vertices, BlendMode.src, fill);
     }
   }
 
@@ -401,40 +642,57 @@ class _MeshPainter extends CustomPainter {
     final hasColor = cloud.colors.isNotEmpty;
     final pos = cloud.positions;
     final col = cloud.colors;
-    
-    final m0 = mvp.storage[0], m4 = mvp.storage[4], m8 = mvp.storage[8], m12 = mvp.storage[12];
-    final m1 = mvp.storage[1], m5 = mvp.storage[5], m9 = mvp.storage[9], m13 = mvp.storage[13];
-    final m3 = mvp.storage[3], m7 = mvp.storage[7], m11 = mvp.storage[11], m15 = mvp.storage[15];
+
+    final m0 = mvp.storage[0],
+        m4 = mvp.storage[4],
+        m8 = mvp.storage[8],
+        m12 = mvp.storage[12];
+    final m1 = mvp.storage[1],
+        m5 = mvp.storage[5],
+        m9 = mvp.storage[9],
+        m13 = mvp.storage[13];
+    final m3 = mvp.storage[3],
+        m7 = mvp.storage[7],
+        m11 = mvp.storage[11],
+        m15 = mvp.storage[15];
 
     final isHeatmap = mode == ShadeMode.heatmap;
 
     for (var i = 0; i < cloud.count; i++) {
       final i3 = i * 3;
       final x = pos[i3], y = pos[i3 + 1], z = pos[i3 + 2];
-      
+
       final clipW = m3 * x + m7 * y + m11 * z + m15;
       if (clipW <= 1e-6) continue;
-      
+
       final clipX = m0 * x + m4 * y + m8 * z + m12;
       final clipY = m1 * x + m5 * y + m9 * z + m13;
-      
+
       final ndcX = clipX / clipW;
       final ndcY = clipY / clipW;
-      
+
       final sx = (ndcX * 0.5 + 0.5) * w + panPx.dx;
       final sy = (1 - (ndcY * 0.5 + 0.5)) * h + panPx.dy;
-      
+
       if (isHeatmap) {
-        // Generate a beautiful rainbow heatmap based on the physical height (Y axis) of the point
-        final normalizedY = ((y - center.y) / (radius * 1.5) + 0.5).clamp(0.0, 1.0);
-        dot.color = HSVColor.fromAHSV(1.0, 240 * (1 - normalizedY), 1.0, 1.0).toColor();
+        // Physical height only; this is not an accuracy/confidence estimate.
+        final normalizedY = ((y - center.y) / (radius * 1.5) + 0.5).clamp(
+          0.0,
+          1.0,
+        );
+        dot.color = HSVColor.fromAHSV(
+          1.0,
+          240 * (1 - normalizedY),
+          1.0,
+          1.0,
+        ).toColor();
       } else if (hasColor) {
         final i4 = i * 4;
         dot.color = Color.fromARGB(255, col[i4], col[i4 + 1], col[i4 + 2]);
       } else {
         dot.color = const Color(0xFF4CC2FF);
       }
-      
+
       canvas.drawRect(Rect.fromLTWH(sx, sy, 2.0, 2.0), dot);
     }
   }
@@ -455,7 +713,12 @@ class _MeshPainter extends CustomPainter {
       final s = project(_vert(m, v));
       if (s == null) continue;
       dot.color = m.hasColors
-          ? Color.fromARGB(255, m.colors[v * 4], m.colors[v * 4 + 1], m.colors[v * 4 + 2])
+          ? Color.fromARGB(
+              255,
+              m.colors[v * 4],
+              m.colors[v * 4 + 1],
+              m.colors[v * 4 + 2],
+            )
           : const Color(0xFF8FB7CC);
       canvas.drawCircle(s, 1.0, dot);
     }
@@ -463,38 +726,31 @@ class _MeshPainter extends CustomPainter {
 
   // ── helpers ────────────────────────────────────────────────────────────────
 
-  vm.Vector3 _vert(MeshData m, int i) =>
-      vm.Vector3(m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2]);
+  vm.Vector3 _vert(MeshData m, int i) => vm.Vector3(
+        m.positions[i * 3],
+        m.positions[i * 3 + 1],
+        m.positions[i * 3 + 2],
+      );
 
   double _vertZ(MeshData m, int i, vm.Matrix4 mvp) {
-    final v = mvp.transform(vm.Vector4(
-        m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2], 1));
-    return v.w.abs() < 1e-6 ? 0 : v.z / v.w;
-  }
-
-  Color _avgVertexColor(MeshData m, int a, int b, int c) {
-    int ch(int i, int o) => m.colors[i * 4 + o];
-    return Color.fromARGB(
-      255,
-      (ch(a, 0) + ch(b, 0) + ch(c, 0)) ~/ 3,
-      (ch(a, 1) + ch(b, 1) + ch(c, 1)) ~/ 3,
-      (ch(a, 2) + ch(b, 2) + ch(c, 2)) ~/ 3,
+    final v = mvp.transform(
+      vm.Vector4(
+        m.positions[i * 3],
+        m.positions[i * 3 + 1],
+        m.positions[i * 3 + 2],
+        1,
+      ),
     );
-  }
-
-  Color _heatColor(Scan scan, int a, int b, int c) {
-    final cloud = scan.pointCloud;
-    if (cloud == null || cloud.confidence.isEmpty) return const Color(0xFF888888);
-    // mesh verts don't map 1:1 to cloud confidence; approximate with a mid value.
-    // A real heatmap samples the fused confidence field — tracked in ROADMAP.
-    return const Color(0xFF33CC88);
+    return v.w.abs() < 1e-6 ? 0 : v.z / v.w;
   }
 
   (vm.Vector3, vm.Vector3) _cloudBounds(PointCloud c) {
     final min = vm.Vector3.all(double.infinity);
     final max = vm.Vector3.all(double.negativeInfinity);
     for (var i = 0; i < c.count; i++) {
-      final x = c.positions[i * 3], y = c.positions[i * 3 + 1], z = c.positions[i * 3 + 2];
+      final x = c.positions[i * 3],
+          y = c.positions[i * 3 + 1],
+          z = c.positions[i * 3 + 2];
       if (x < min.x) min.x = x;
       if (y < min.y) min.y = y;
       if (z < min.z) min.z = z;
@@ -508,28 +764,34 @@ class _MeshPainter extends CustomPainter {
   void _drawEmpty(Canvas canvas, Size size) {
     final tp = TextPainter(
       text: const TextSpan(
-          text: 'No geometry', style: TextStyle(color: Colors.white24)),
+        text: 'No geometry',
+        style: TextStyle(color: Colors.white24),
+      ),
       textDirection: TextDirection.ltr,
     )..layout();
-    tp.paint(canvas, Offset((size.width - tp.width) / 2, (size.height - tp.height) / 2));
+    tp.paint(
+      canvas,
+      Offset((size.width - tp.width) / 2, (size.height - tp.height) / 2),
+    );
   }
 
   void _hint(Canvas canvas, Size size, String text) {
     final tp = TextPainter(
       text: TextSpan(
-          text: text,
-          style: const TextStyle(color: Colors.white38, fontSize: 11)),
+        text: text,
+        style: const TextStyle(color: Colors.white38, fontSize: 11),
+      ),
       textDirection: TextDirection.ltr,
     )..layout(maxWidth: size.width - 24);
     tp.paint(canvas, Offset(12, size.height - tp.height - 10));
   }
-  
+
   // Professional 3D axis indicator in bottom left corner
   void _drawAxis(Canvas canvas, Size size, double yaw, double pitch) {
     final cx = 40.0;
     final cy = size.height - 40.0;
     final length = 20.0;
-    
+
     // Create a mini view matrix purely for the camera's rotation
     final eye = vm.Vector3(
       math.cos(pitch) * math.sin(yaw),
@@ -537,39 +799,48 @@ class _MeshPainter extends CustomPainter {
       math.cos(pitch) * math.cos(yaw),
     );
     final view = CameraMath.lookAt(eye, vm.Vector3.zero(), vm.Vector3(0, 1, 0));
-    
+
     Offset proj(vm.Vector3 p) {
       final v = view.transform(vm.Vector4(p.x, p.y, p.z, 0));
       return Offset(cx + v.x * length, cy - v.y * length);
     }
-    
+
     final o = proj(vm.Vector3.zero());
     final px = proj(vm.Vector3(1, 0, 0));
     final py = proj(vm.Vector3(0, 1, 0));
     final pz = proj(vm.Vector3(0, 0, 1));
-    
-    final paint = Paint()..strokeWidth = 2.0..style = PaintingStyle.stroke;
-    
+
+    final paint = Paint()
+      ..strokeWidth = 2.0
+      ..style = PaintingStyle.stroke;
+
     // X - Red
     paint.color = Colors.redAccent;
     canvas.drawLine(o, px, paint);
-    
+
     // Y - Green
     paint.color = Colors.greenAccent;
     canvas.drawLine(o, py, paint);
-    
+
     // Z - Blue
     paint.color = Colors.blueAccent;
     canvas.drawLine(o, pz, paint);
-    
+
     void drawText(String text, Offset p, Color color) {
       final tp = TextPainter(
-        text: TextSpan(text: text, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.bold)),
+        text: TextSpan(
+          text: text,
+          style: TextStyle(
+            color: color,
+            fontSize: 10,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
         textDirection: TextDirection.ltr,
       )..layout();
       tp.paint(canvas, p - Offset(tp.width / 2, tp.height / 2));
     }
-    
+
     drawText('X', px, Colors.redAccent);
     drawText('Y', py, Colors.greenAccent);
     drawText('Z', pz, Colors.blueAccent);
@@ -583,6 +854,8 @@ class _MeshPainter extends CustomPainter {
       old.distance != distance ||
       old.pan != pan ||
       old.mode != mode ||
+      old.surfaceImage != surfaceImage ||
+      old.background != background ||
       old.scan.mesh != scan.mesh;
 }
 
@@ -592,21 +865,40 @@ Future<Uint8List> renderScanToPng(
   Scan scan, {
   Size size = const Size(1200, 1200),
   Color background = const Color(0xFF0A0C10),
+  ShadeMode mode = ShadeMode.solid,
+  double? yaw,
+  double? pitch,
 }) async {
+  final orbit = initialSurfaceOrbit(scan);
+  final viewYaw = yaw ?? orbit.yaw, viewPitch = pitch ?? orbit.pitch;
+  ui.Image? surface;
+  if ((mode == ShadeMode.solid || mode == ShadeMode.heatmap) &&
+      !scan.mesh.isEmpty &&
+      scan.mesh.triangleCount <= MeshView.maxTrianglesForSolid) {
+    final bytes = await compute(
+        rasterizeSurface,
+        SurfaceFrameRequest(scan.mesh, size.width.toInt(), size.height.toInt(),
+            viewYaw, viewPitch, 1, 0, 0, mode == ShadeMode.heatmap));
+    surface = await _rgbaImage(bytes, size.width.toInt(), size.height.toInt());
+  }
   final recorder = ui.PictureRecorder();
   final canvas = Canvas(recorder);
   final painter = _MeshPainter(
     scan: scan,
-    mode: ShadeMode.solid,
-    yaw: 0.6,
-    pitch: 0.5,
+    mode: mode,
+    yaw: viewYaw,
+    pitch: viewPitch,
     distance: 1.0,
     pan: vm.Vector2.zero(),
     background: background,
+    surfaceImage: surface,
   );
   painter.paint(canvas, size);
   final picture = recorder.endRecording();
   final image = await picture.toImage(size.width.toInt(), size.height.toInt());
   final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+  image.dispose();
+  picture.dispose();
+  surface?.dispose();
   return bytes!.buffer.asUint8List();
 }

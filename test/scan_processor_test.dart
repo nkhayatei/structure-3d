@@ -19,7 +19,7 @@ Scan _rawScan(CaptureQuality quality) {
   ]);
   final indices = Uint32List.fromList([
     0, 1, 2, // tri A
-    3, 4, 5, // tri B (shares the quad, via duplicate verts)
+    3, 5, 4, // tri B (same winding as A, via duplicate verts)
     6, 7, 8, // the speckle
   ]);
   return Scan(
@@ -32,6 +32,89 @@ Scan _rawScan(CaptureQuality quality) {
 
 void main() {
   group('ScanProcessor', () {
+    test('indexed native surfaces keep submillimetre triangles', () async {
+      final mesh = MeshData(
+        positions: Float32List.fromList([
+          0,
+          0,
+          0,
+          .0003,
+          0,
+          0,
+          .0003,
+          .0003,
+          0,
+          0,
+          .0003,
+          0,
+        ]),
+        indices: Uint32List.fromList([0, 1, 2, 0, 2, 3]),
+      );
+      final scan = Scan(
+        id: 'indexed-native',
+        createdAt: DateTime(2026),
+        quality: CaptureQuality.depthFromMotion,
+        objectSizeMeters: .3,
+        reconstructionReport: {
+          'surfaceExtraction': 'observedMarchingTetrahedra'
+        },
+        mesh: mesh,
+      );
+      final processed = await ScanProcessor.process(scan);
+      expect(processed.mesh.triangleCount, 2);
+      expect(processed.mesh.positions, mesh.positions);
+      final again = await ScanProcessor.reclean(processed.mesh,
+          objectSizeMeters: .3, preserveTopology: true);
+      expect(again.triangleCount, 2);
+      expect(again.positions, mesh.positions);
+    });
+    test('object cleanup keeps a small face beside a larger support surface',
+        () async {
+      final positions = <double>[];
+      final indices = <int>[];
+      for (var y = 0; y <= 10; y++) {
+        for (var x = 0; x <= 10; x++) {
+          positions.addAll([x * 0.01, 0, y * 0.01]);
+        }
+      }
+      for (var y = 0; y < 10; y++) {
+        for (var x = 0; x < 10; x++) {
+          final a = y * 11 + x;
+          indices.addAll([a, a + 1, a + 12, a, a + 12, a + 11]);
+        }
+      }
+      final face = positions.length ~/ 3;
+      positions.addAll([
+        0.04,
+        0.04,
+        0.04,
+        0.046,
+        0.04,
+        0.04,
+        0.046,
+        0.04,
+        0.046,
+        0.04,
+        0.04,
+        0.046
+      ]);
+      indices.addAll([face, face + 1, face + 2, face, face + 2, face + 3]);
+      final scan = Scan(
+          id: 'small-object',
+          createdAt: DateTime(2026),
+          quality: CaptureQuality.depthFromMotion,
+          objectSizeMeters: 0.2,
+          mesh: MeshData(
+              positions: Float32List.fromList(positions),
+              indices: Uint32List.fromList(indices)));
+      final out = await ScanProcessor.process(scan);
+      expect(out.mesh.triangleCount, 202);
+      expect(out.mesh.dimensions().y, closeTo(0.04, 1e-5));
+      expect(out.objectSizeMeters, 0.2);
+      final recleaned = await ScanProcessor.reclean(out.mesh,
+          objectSizeMeters: out.objectSizeMeters);
+      expect(recleaned.triangleCount, 202);
+    });
     test('welds duplicate seam verts and drops speckle islands', () async {
       final raw = _rawScan(CaptureQuality.lidar);
       expect(raw.mesh.vertexCount, 9); // raw: 6 quad + 3 speckle
@@ -102,15 +185,24 @@ void main() {
       final verts = <double>[];
       for (var y = 0; y <= n; y++) {
         for (var x = 0; x <= n; x++) {
-          verts..add(x.toDouble())..add(y.toDouble())..add(0);
+          verts
+            ..add(x.toDouble())
+            ..add(y.toDouble())
+            ..add(0);
         }
       }
       final idx = <int>[];
       int at(int x, int y) => y * (n + 1) + x;
       for (var y = 0; y < n; y++) {
         for (var x = 0; x < n; x++) {
-          idx..add(at(x, y))..add(at(x + 1, y))..add(at(x + 1, y + 1));
-          idx..add(at(x, y))..add(at(x + 1, y + 1))..add(at(x, y + 1));
+          idx
+            ..add(at(x, y))
+            ..add(at(x + 1, y))
+            ..add(at(x + 1, y + 1));
+          idx
+            ..add(at(x, y))
+            ..add(at(x + 1, y + 1))
+            ..add(at(x, y + 1));
         }
       }
       final dense = MeshData(

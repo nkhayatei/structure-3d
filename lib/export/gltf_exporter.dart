@@ -10,6 +10,18 @@ import '../model/scan.dart';
 /// GLB (single file) is what the UI offers by default; a split .gltf + .bin is
 /// available for pipelines that want the JSON separately.
 class GltfExporter {
+  /// A single JSON glTF file with its binary buffer embedded as a data URI.
+  static String encodeGltf(MeshData m, {String name = 'structura'}) {
+    final built = build(m, name: name);
+    built.json['buffers'] = [
+      {
+        'byteLength': built.bin.length,
+        'uri': 'data:application/octet-stream;base64,${base64Encode(built.bin)}',
+      },
+    ];
+    return jsonEncode(built.json);
+  }
+
   /// Build the glTF JSON + the binary buffer. Returns both so the caller can
   /// pack a .glb or write .gltf/.bin. Positions are metres, Y-up (glTF's axis).
   static ({Map<String, dynamic> json, Uint8List bin}) build(

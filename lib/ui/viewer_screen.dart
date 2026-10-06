@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:vector_math/vector_math_64.dart' as vm;
 
 import '../ar/ar_service.dart';
@@ -6,13 +7,15 @@ import '../export/export_service.dart';
 import '../export/exporters.dart';
 import '../mesh/dedrift.dart';
 import '../mesh/scan_processor.dart';
+import '../mesh/surface_quality.dart';
 import '../model/scan.dart';
+import '../model/scan_kind.dart';
 import 'mesh_view.dart';
 import 'theme.dart';
 
 /// Post-capture: view the scan, read its measured dimensions, optimize it against
-/// a triangle budget, and export/share/save. The 3D viewport itself is a GL
-/// widget (mesh_view.dart); this screen is the surrounding controls.
+/// a triangle budget, and export/share/save. The viewport uses a shared canvas
+/// renderer; surface assessment runs in an isolate.
 class ViewerScreen extends StatefulWidget {
   const ViewerScreen({super.key, required this.scan});
   final Scan scan;
@@ -27,23 +30,37 @@ class _ViewerScreenState extends State<ViewerScreen> {
   final _ar = ArService();
   bool _busy = false;
   ShadeMode _mode = ShadeMode.solid;
+  late Future<SurfaceAssessment> _surface = compute(assessSurface, _scan.mesh);
 
   /// De-drift analysis of the current mesh — non-null when duplication is worth
   /// offering to fix (the "two toilets" case). Recomputed after any mesh change.
-  late DriftReport _drift = DeDrift.analyze(_scan.mesh);
+  double get _driftCell => _scan.objectSizeMeters == null
+      ? .04
+      : (_scan.objectSizeMeters! / 200).clamp(.0005, .003);
+  DriftReport _analyzeDrift(MeshData mesh) => DeDrift.analyze(
+        mesh,
+        voxel: _scan.objectSizeMeters == null ? .05 : _driftCell,
+      );
+  late DriftReport _drift = _analyzeDrift(_scan.mesh);
 
   @override
   Widget build(BuildContext context) {
     final m = _scan.mesh;
     final c = _scan.pointCloud;
-    
+
     // Calculate dimensions from either the mesh or the point cloud
     vm.Vector3 dims = vm.Vector3.zero();
     if (m.isEmpty && c != null && !c.isEmpty) {
-      double minX = double.infinity, minY = double.infinity, minZ = double.infinity;
-      double maxX = double.negativeInfinity, maxY = double.negativeInfinity, maxZ = double.negativeInfinity;
+      double minX = double.infinity,
+          minY = double.infinity,
+          minZ = double.infinity;
+      double maxX = double.negativeInfinity,
+          maxY = double.negativeInfinity,
+          maxZ = double.negativeInfinity;
       for (int i = 0; i < c.count; i++) {
-        final x = c.positions[i * 3], y = c.positions[i * 3 + 1], z = c.positions[i * 3 + 2];
+        final x = c.positions[i * 3],
+            y = c.positions[i * 3 + 1],
+            z = c.positions[i * 3 + 2];
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (z < minZ) minZ = z;
@@ -55,13 +72,16 @@ class _ViewerScreenState extends State<ViewerScreen> {
     } else {
       dims = m.dimensions();
     }
-    
+
     final isPointCloudOnly = m.isEmpty;
     final countLabel = isPointCloudOnly ? 'Points' : 'Triangles';
     final countValue = isPointCloudOnly ? (c?.count ?? 0) : m.triangleCount;
+    final viewGap =
+        (_scan.reconstructionReport?['largestSupportedViewGapDegrees'] as num?)
+            ?.toDouble();
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Scan'),
+        title: Text(_scan.name, maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
           IconButton(
             onPressed: _busy ? null : _showExportSheet,
@@ -72,6 +92,23 @@ class _ViewerScreenState extends State<ViewerScreen> {
       ),
       body: Column(
         children: [
+          if (_scan.kind == ScanKind.head)
+            const Padding(
+              padding: EdgeInsets.all(Insets.s),
+              child: Text('سطح بیرونی کلاه · آزمایشی · اندازه‌گیری بالینی نیست',
+                  style: TextStyle(color: Colors.amber),
+                  textAlign: TextAlign.center),
+            ),
+          if (viewGap != null && viewGap > 90)
+            const Padding(
+              padding: EdgeInsets.symmetric(
+                  horizontal: Insets.m, vertical: Insets.s),
+              child: Text(
+                'نماهای کافی برای تأیید مدل کامل ۳۶۰ درجه ثبت نشده است؛ گزارش سطح را بررسی کنید.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.amber),
+              ),
+            ),
           // 3D viewport — interactive software-rendered mesh (orbit/pan/zoom),
           // with a shade-mode selector overlaid top-right.
           Expanded(
@@ -93,17 +130,24 @@ class _ViewerScreenState extends State<ViewerScreen> {
                   child: _ModeSelector(
                     mode: _mode,
                     onChanged: (m) {
-                      if (isPointCloudOnly && (m == ShadeMode.solid || m == ShadeMode.wireframe)) {
+                      if (isPointCloudOnly &&
+                          (m == ShadeMode.solid || m == ShadeMode.wireframe)) {
                         showDialog(
                           context: context,
                           builder: (ctx) => AlertDialog(
                             backgroundColor: const Color(0xFF14171F),
-                            title: const Text('چرا Solid و Wireframe کار نمیکنند؟', style: TextStyle(color: Colors.white)),
+                            title: const Text(
+                              'این اسکن سطح پیوسته ندارد',
+                              style: TextStyle(color: Colors.white),
+                            ),
                             content: const Text(
-                              'چون اسکن اندرویدی شما در حال حاضر فقط یک مشت نقطه (Dot) تولید میکند، نه یک سطح به هم پیوسته (Mesh).\n\n'
-                              'دکمه Solid برای "توپر کردن سطوح بین نقطه‌ها" است و دکمه Wireframe برای "کشیدن خط بین نقطه‌ها" است.\n\n'
-                              'تا زمانی که در آینده الگوریتم‌های پیچیده مثلث‌بندی (Meshing) را به برنامه اضافه نکنیم، نرم‌افزار نمی‌داند کدام نقطه را باید به کدام نقطه وصل کند تا توپر شود!',
-                              style: TextStyle(color: Colors.white70, height: 1.5, fontSize: 13),
+                              'برای این اسکن فقط نقاط ثبت شده‌اند و شواهد کافی برای ساخت سطح پیوسته موجود نیست.\n\n'
+                              'برای جسم ثابت، عکس‌های چندزاویه را از بخش بازسازی اسکن ذخیره‌شده دوباره پردازش کنید. در حالت محیط، نماهای بیشتری از قسمت‌های ناقص ثبت کنید.',
+                              style: TextStyle(
+                                color: Colors.white70,
+                                height: 1.5,
+                                fontSize: 13,
+                              ),
                               textAlign: TextAlign.justify,
                             ),
                             actions: [
@@ -131,13 +175,29 @@ class _ViewerScreenState extends State<ViewerScreen> {
                 _Stat(label: 'Quality', value: _scan.quality.label),
                 _Stat(label: countLabel, value: _fmt(countValue)),
                 _Stat(
-                    label: 'Size',
-                    value:
-                        '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m'),
+                  label: 'Model bounds',
+                  value:
+                      '${dims.x.toStringAsFixed(2)}×${dims.y.toStringAsFixed(2)}×${dims.z.toStringAsFixed(2)} m',
+                ),
               ],
             ),
           ),
           const SizedBox(height: Insets.m),
+          if (!m.isEmpty)
+            FutureBuilder<SurfaceAssessment>(
+              future: _surface,
+              builder: (context, snapshot) {
+                final facts = snapshot.data;
+                if (facts == null) return const SizedBox.shrink();
+                return TextButton.icon(
+                  icon: const Icon(Icons.analytics_outlined),
+                  label: Text(
+                    'سطح: ${facts.components} بخش · بزرگ‌ترین بخش ${(facts.largestAreaFraction * 100).round()}٪',
+                  ),
+                  onPressed: () => _showSurfaceFacts(facts),
+                );
+              },
+            ),
           // De-drift banner — only when the scan looks duplicated (the "two
           // toilets" case). Honest: says what it found and what a fix would do.
           if (_drift.doubled)
@@ -146,16 +206,24 @@ class _ViewerScreenState extends State<ViewerScreen> {
               child: Container(
                 padding: const EdgeInsets.all(Insets.s),
                 decoration: BoxDecoration(
-                  border: Border.all(color: Colors.orangeAccent.withOpacity(0.4)),
+                  border: Border.all(
+                    color: Colors.orangeAccent.withOpacity(0.4),
+                  ),
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: Row(
                   children: [
-                    const Icon(Icons.content_copy, size: 18, color: Colors.orangeAccent),
+                    const Icon(
+                      Icons.content_copy,
+                      size: 18,
+                      color: Colors.orangeAccent,
+                    ),
                     const SizedBox(width: Insets.s),
                     Expanded(
-                      child: Text(_drift.summary,
-                          style: const TextStyle(fontSize: 12, height: 1.3)),
+                      child: Text(
+                        _drift.summary,
+                        style: const TextStyle(fontSize: 12, height: 1.3),
+                      ),
                     ),
                     const SizedBox(width: Insets.s),
                     TextButton(
@@ -213,12 +281,18 @@ class _ViewerScreenState extends State<ViewerScreen> {
     setState(() => _busy = true);
     // Runs the same pipeline as the post-capture pass, on a background isolate
     // (ScanProcessor.reclean → compute()), so a big mesh never janks the UI.
-    final cleaned =
-        await ScanProcessor.reclean(_scan.mesh, triangleBudget: 150000);
+    final cleaned = await ScanProcessor.reclean(
+      _scan.mesh,
+      triangleBudget: 150000,
+      objectSizeMeters: _scan.objectSizeMeters,
+      preserveTopology: _scan.reconstructionReport?['surfaceExtraction'] ==
+          'observedMarchingTetrahedra',
+    );
     if (!mounted) return;
     setState(() {
       _scan.mesh = cleaned;
-      _drift = DeDrift.analyze(cleaned);
+      _surface = compute(assessSurface, cleaned);
+      _drift = _analyzeDrift(cleaned);
       _busy = false;
     });
     _toast('Optimized to ${_fmt(cleaned.triangleCount)} triangles');
@@ -229,18 +303,74 @@ class _ViewerScreenState extends State<ViewerScreen> {
   Future<void> _fixDoubling() async {
     setState(() => _busy = true);
     final before = _scan.mesh.vertexCount;
-    final merged = DeDrift.merge(_scan.mesh);
+    final merged = DeDrift.merge(_scan.mesh, cell: _driftCell);
     if (!mounted) return;
     setState(() {
       _scan.mesh = merged;
-      _drift = DeDrift.analyze(merged);
+      _surface = compute(assessSurface, merged);
+      _drift = _analyzeDrift(merged);
       _busy = false;
     });
-    _toast('Merged duplicates: ${_fmt(before)} → ${_fmt(merged.vertexCount)} vertices');
+    _toast(
+      'Merged duplicates: ${_fmt(before)} → ${_fmt(merged.vertexCount)} vertices',
+    );
   }
 
   /// Place/walk the scan at real scale via AR Quick Look. Honest failure messages
   /// (no AR support, USDZ export failed) rather than a silent no-op.
+  void _showSurfaceFacts(SurfaceAssessment facts) {
+    final report = _scan.reconstructionReport;
+    final gap = (report?['largestSupportedViewGapDegrees'] as num?)?.toDouble();
+    final boundary = (report?['selectionBoundaryFraction'] as num?)?.toDouble();
+    final voxel = (report?['voxelSizeMeters'] as num?)?.toDouble();
+    final frames = report?['frames'] as num?;
+    final supported = report?['viewsWithDepth'] as num?;
+    final supportCut = report?['supportPlane'] as Map?;
+    final contactBand = (supportCut?['clearanceMeters'] as num?)?.toDouble();
+    final lines = <String>[
+      'نوع اسکن: ${_scan.kind.label}',
+      if (_scan.headProfile != null)
+        'فرد: ${_scan.headProfile!.name} · سن هنگام ثبت: ${_scan.headProfile!.ageLabel}\n${_scan.headProfile!.guidance}',
+      if (_scan.kind == ScanKind.head)
+        'کدهای دارای تطبیق سه‌نما: ${(report?['supportedCapIds'] as List?)?.length ?? 0} از ۴۹؛ نواحی دارای تطبیق: ${(report?['supportedCapRegions'] as List?)?.length ?? 0} از ۹. این اعداد درصد پوشش سطح نیستند.',
+      'بخش‌های جدا: ${facts.components}',
+      'سهم بزرگ‌ترین بخش از مساحت: ${(facts.largestAreaFraction * 100).toStringAsFixed(1)}٪',
+      'لبه‌های باز: ${facts.boundaryEdges}',
+      'لبه‌های دارای بیش از دو وجه: ${facts.nonManifoldEdges}',
+      'مثلث‌های نامعتبر: ${facts.invalidTriangles}',
+      if (frames != null && supported != null)
+        'نماهای دارای عمق کافی برای سطح: $supported از $frames عکس',
+      if (report?['supportPlaneRemoved'] == true)
+        'سطح زیر جسم و داده‌های پایین‌تر از آن حذف شده‌اند.${contactBand == null ? '' : ' حدود ${(contactBand * 1000).toStringAsFixed(1)} میلی‌متر از ناحیهٔ تماس با سطح نیز ممکن است حذف شده باشد.'}',
+      if ((report?['interpolatedVoxels'] as num? ?? 0) > 0)
+        'برخی شکاف‌های کوچک با درون‌یابی بین داده‌های اطراف ترمیم شده‌اند؛ این بخش‌ها اندازه‌گیری مستقیم نیستند.',
+      if (_scan.mesh.extractionTruncated)
+        'استخراج سطح به سقف ظرفیت رسیده است؛ ممکن است بخشی از مدل حذف شده باشد.',
+      if (gap != null)
+        'بزرگ‌ترین فاصلهٔ زاویه‌ای نماهای مؤثر: ${gap.toStringAsFixed(1)} درجه',
+      if (voxel != null)
+        'گام شبکه: ${(voxel * 1000).toStringAsFixed(1)} میلی‌متر (دقت اندازه‌گیری نیست)',
+      if (gap != null && gap > 45)
+        '\nپوشش نماها ناقص است؛ از زاویه‌های جاافتاده هم عکس بگیرید.',
+      if (boundary != null && boundary > .03)
+        '\n${(boundary * 100).round()}٪ نقاط نزدیک مرز ثبت‌اند؛ احتمال بریده‌شدن جسم وجود دارد. محدوده را بزرگ‌تر کنید و همین عکس‌ها را دوباره بازسازی کنید.',
+      '\nلبهٔ باز می‌تواند مرز طبیعی سطح یا بخش ثبت‌نشده باشد. این گزارش دقت بالینی یا کامل‌بودن سر را تأیید نمی‌کند.',
+    ];
+    showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('گزارش سطح و پوشش'),
+        content: SingleChildScrollView(child: Text(lines.join('\n'))),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('بستن'),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _viewInAR() async {
     setState(() => _busy = true);
     try {
@@ -268,8 +398,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
           mainAxisSize: MainAxisSize.min,
           children: [
             const SizedBox(height: Insets.s),
-            const Text('Export to…',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+            const Text(
+              'Export to…',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
             const SizedBox(height: Insets.s),
             for (final f in ExportService.offered)
               ListTile(
@@ -324,8 +456,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
 
   void _toast(String msg) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   static String _fmt(int n) =>
@@ -343,12 +474,15 @@ class _Stat extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label,
-              style: const TextStyle(color: Colors.white38, fontSize: 12)),
+          Text(
+            label,
+            style: const TextStyle(color: Colors.white38, fontSize: 12),
+          ),
           const SizedBox(height: 2),
-          Text(value,
-              style:
-                  const TextStyle(fontSize: 15, fontWeight: FontWeight.w600)),
+          Text(
+            value,
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          ),
         ],
       ),
     );

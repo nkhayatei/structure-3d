@@ -5,7 +5,9 @@ plugins {
 }
 
 android {
-    namespace = "com.sinhaankur.structura"
+    buildFeatures { prefab = true }
+    testBuildType = "profile"
+    namespace = "com.scan3d.structura"
     compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
@@ -16,7 +18,7 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.sinhaankur.structura"
+        applicationId = "com.scan3d.structura"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         // Android 10+ matches the product floor (ARCore Depth).
@@ -28,6 +30,11 @@ android {
         // flag during build.
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        externalNativeBuild { cmake {
+            arguments += "-DANDROID_STL=c++_shared"
+            arguments += "-DSTRUCTURA_GEOMETRY_TESTS=${if (project.hasProperty("geometryTests")) "ON" else "OFF"}"
+        } }
     }
 
     buildTypes {
@@ -56,4 +63,8 @@ flutter {
 dependencies {
     // ARCore Depth API — used by StructuraCapturePlugin.
     implementation("com.google.ar:core:1.48.0")
+    implementation("org.opencv:opencv:4.12.0")
+    implementation("androidx.exifinterface:exifinterface:1.4.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 }

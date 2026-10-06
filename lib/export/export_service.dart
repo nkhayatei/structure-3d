@@ -59,7 +59,8 @@ class ExportService {
   /// Photos only accepts images/videos, so we save the caller-provided render
   /// [pngBytes] (a snapshot of the 3D viewer). The mesh itself goes through
   /// [shareToTools] / Files, not Photos.
-  Future<void> saveRenderToPhotos(Uint8List pngBytes, {String album = 'Structura'}) async {
+  Future<void> saveRenderToPhotos(Uint8List pngBytes,
+      {String album = 'Structura'}) async {
     final hasAccess = await Gal.hasAccess(toAlbum: true);
     if (!hasAccess) {
       final granted = await Gal.requestAccess(toAlbum: true);
@@ -98,11 +99,7 @@ class ExportService {
       case ExportFormat.glb:
         return GltfExporter.encodeGlb(m, name: scan.name);
       case ExportFormat.gltf:
-        // For .gltf we still embed the buffer (data URI would bloat); most tools
-        // read GLB fine, but when a user picks .gltf we write the GLB bytes under
-        // the .gltf name would be wrong — so emit a self-contained GLB and note
-        // it. Split gltf+bin is a later option (docs/EXPORT.md).
-        return GltfExporter.encodeGlb(m, name: scan.name);
+        return GltfExporter.encodeGltf(m, name: scan.name);
       case ExportFormat.usdz:
         throw StateError('USDZ is exported via the native channel');
     }
@@ -116,6 +113,7 @@ class ExportService {
     var flags = 0;
     if (hasNormals) flags |= 0x1;
     if (hasColors) flags |= 0x2;
+    if (m.extractionTruncated) flags |= 0x4;
     final size = 16 +
         m.positions.lengthInBytes +
         (hasNormals ? m.normals.lengthInBytes : 0) +

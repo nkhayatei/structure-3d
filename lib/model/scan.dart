@@ -1,6 +1,8 @@
 import 'dart:typed_data';
 
 import 'package:vector_math/vector_math_64.dart';
+import 'scan_kind.dart';
+import 'head_scan_profile.dart';
 
 /// The capture quality Structura actually achieved for a scan. We label this
 /// honestly and never present a depth-from-motion scan as LiDAR-clean.
@@ -37,6 +39,7 @@ class MeshData {
     required this.indices,
     Float32List? normals,
     Uint8List? colors,
+    this.extractionTruncated = false,
   })  : normals = normals ?? Float32List(0),
         colors = colors ?? Uint8List(0);
 
@@ -44,6 +47,9 @@ class MeshData {
   final Uint32List indices;
   Float32List normals;
   Uint8List colors;
+
+  /// Native extraction reached its capacity; this is separate from decimation.
+  final bool extractionTruncated;
 
   int get vertexCount => positions.length ~/ 3;
   int get triangleCount => indices.length ~/ 3;
@@ -84,8 +90,11 @@ class MeshData {
 
 /// A colored point cloud — the raw fusion product before/besides meshing.
 class PointCloud {
-  PointCloud({required this.positions, Uint8List? colors, Float32List? confidence})
-      : colors = colors ?? Uint8List(0),
+  PointCloud({
+    required this.positions,
+    Uint8List? colors,
+    Float32List? confidence,
+  })  : colors = colors ?? Uint8List(0),
         confidence = confidence ?? Float32List(0);
 
   /// 3 floats / point (x, y, z) metres.
@@ -111,11 +120,23 @@ class Scan {
     this.pointCloud,
     this.name = 'Scan',
     this.gravityAligned = false,
+    this.objectSizeMeters,
+    this.reconstructionReport,
+    this.kind = ScanKind.environment,
+    this.headProfile,
   });
 
   final String id;
   final DateTime createdAt;
   final CaptureQuality quality;
+
+  /// Fixed capture-volume side length, when the user chose object mode.
+  final double? objectSizeMeters;
+
+  /// Native acquisition facts; these do not establish clinical accuracy.
+  final Map<String, dynamic>? reconstructionReport;
+  final ScanKind kind;
+  final HeadScanProfile? headProfile;
 
   /// The reconstructed mesh — the primary artifact.
   MeshData mesh;

@@ -3,7 +3,11 @@ import 'package:flutter/material.dart';
 import '../capture/capture_channel.dart';
 import '../capture/camera_permission.dart';
 import '../model/scan.dart';
+import '../model/scan_kind.dart';
+import 'head_cap_guide.dart';
+import 'head_profile_dialog.dart';
 import 'capture_screen.dart';
+import 'photo_rebuild_screen.dart';
 import 'theme.dart';
 
 /// Landing screen. Queries what capture the device can do and says so honestly,
@@ -30,7 +34,7 @@ class _HomeScreenState extends State<HomeScreen> {
     // ARCore Session creation requires camera permission.
     // Without it, querySupport fails and the 'New Scan' button stays disabled.
     await ensureCameraPermission();
-    
+
     final s = await CaptureChannel.instance.querySupport();
     if (mounted) {
       setState(() {
@@ -47,8 +51,7 @@ class _HomeScreenState extends State<HomeScreen> {
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(Insets.l),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          child: ListView(
             children: [
               const SizedBox(height: Insets.l),
               Text('Structura',
@@ -66,18 +69,52 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               const SizedBox(height: Insets.l),
               if (_loading)
-                const Expanded(child: Center(child: CircularProgressIndicator()))
+                const Center(child: CircularProgressIndicator())
               else ...[
                 _DeviceCard(support: s),
-                const Spacer(),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: (s?.supported ?? false) ? _startCapture : null,
-                    icon: const Icon(Icons.center_focus_strong),
-                    label: const Text('New Scan'),
-                  ),
+                const SizedBox(height: Insets.l),
+                for (final kind in ScanKind.values) ...[
+                  SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: (s?.supported ?? false) &&
+                                (kind != ScanKind.head ||
+                                    (s?.supportsHeadCapScanning ?? false))
+                            ? () => _startCapture(kind)
+                            : null,
+                        icon: Icon(switch (kind) {
+                          ScanKind.head => Icons.face,
+                          ScanKind.environment => Icons.home_outlined,
+                          ScanKind.object => Icons.view_in_ar_outlined,
+                        }),
+                        label: Text(kind.label),
+                      )),
+                  const SizedBox(height: Insets.s),
+                ],
+                TextButton.icon(
+                  onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                          builder: (_) => const HeadCapGuide())),
+                  icon: const Icon(Icons.help_outline),
+                  label: const Text('طرح کلاه و راهنمای نشانگرها'),
                 ),
+                if (!(s?.supportsHeadCapScanning ?? false))
+                  const Text(
+                      'اسکن کلاه نشانگردار در این نسخه برای این دستگاه فعال نیست.',
+                      style: TextStyle(color: Colors.white54, fontSize: 12)),
+                if (s?.supportsPhotoReconstruction ?? false) ...[
+                  const SizedBox(height: Insets.s),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                              builder: (_) => const PhotoRebuildScreen())),
+                      icon: const Icon(Icons.auto_fix_high),
+                      label: const Text('بازسازی اسکن ذخیره‌شده'),
+                    ),
+                  ),
+                ],
                 if (!(s?.supported ?? false)) ...[
                   const SizedBox(height: Insets.s),
                   Text(
@@ -106,7 +143,7 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _startCapture() async {
+  Future<void> _startCapture(ScanKind kind) async {
     final granted = await ensureCameraPermission();
     if (!granted) {
       if (!mounted) return;
@@ -119,8 +156,12 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     CaptureChannel.instance.simulate = false;
     if (!mounted) return;
+    final profile =
+        kind == ScanKind.head ? await showHeadProfileDialog(context) : null;
+    if (!mounted || (kind == ScanKind.head && profile == null)) return;
     Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const CaptureScreen()),
+      MaterialPageRoute(
+          builder: (_) => CaptureScreen(kind: kind, headProfile: profile)),
     );
   }
 
@@ -153,7 +194,7 @@ class _DeviceCard extends StatelessWidget {
           Icons.motion_photos_on,
           const Color(0xFFFFB454),
           'Depth (motion)',
-          'No ToF sensor — works, but noisier. Move slowly for best results.'
+          'Object photos reconstruct on this phone. Room capture uses ARCore depth.'
         ),
       CaptureQuality.unknown => (
           Icons.help_outline,

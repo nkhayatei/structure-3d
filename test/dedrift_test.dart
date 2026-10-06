@@ -16,16 +16,26 @@ void main() {
       final base = pos.length ~/ 3;
       for (var i = 0; i < 10; i++) {
         for (var j = 0; j < 10; j++) {
-          pos..add(i * 0.1 + dx)..add(dy)..add(j * 0.1 + dz);
+          pos
+            ..add(i * 0.1 + dx)
+            ..add(dy)
+            ..add(j * 0.1 + dz);
         }
       }
       for (var i = 0; i < 9; i++) {
         for (var j = 0; j < 9; j++) {
           final a = base + i * 10 + j, b = a + 1, c = a + 10, d = c + 1;
-          idx..add(a)..add(b)..add(c)..add(b)..add(d)..add(c);
+          idx
+            ..add(a)
+            ..add(b)
+            ..add(c)
+            ..add(b)
+            ..add(d)
+            ..add(c);
         }
       }
     }
+
     addGrid(0, 0, 0);
     if (doubled) addGrid(offset, offset, offset); // a second, drifted copy
     return MeshData(
@@ -38,6 +48,17 @@ void main() {
     final r = DeDrift.overlapRatio(plane());
     expect(r, lessThan(1.4));
     expect(DeDrift.looksDoubled(plane()), false);
+  });
+
+  test('small-object analysis and merge preserve a dense measured face', () {
+    final small = plane();
+    final positions =
+        Float32List.fromList(small.positions.map((v) => v * .02).toList());
+    final face = MeshData(positions: positions, indices: small.indices);
+    expect(DeDrift.analyze(face, voxel: .00075).doubled, isFalse);
+    final merged = DeDrift.merge(face, cell: .00075);
+    expect(merged.vertexCount, face.vertexCount);
+    expect(merged.triangleCount, face.triangleCount);
   });
 
   test('overlapRatio flags a drift-doubled shell', () {
@@ -61,7 +82,8 @@ void main() {
     final m = MeshData(
       positions: pos,
       indices: Uint32List.fromList([0, 1, 2]),
-      colors: Uint8List.fromList([200, 0, 0, 255, 0, 200, 0, 255, 0, 0, 200, 255]),
+      colors:
+          Uint8List.fromList([200, 0, 0, 255, 0, 200, 0, 255, 0, 0, 200, 255]),
     );
     final merged = DeDrift.merge(m, cell: 0.1); // all three land in one cell
     expect(merged.hasColors, true);

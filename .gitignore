@@ -4,6 +4,7 @@
 .pub-cache/
 .pub/
 build/
+__pycache__/
 .flutter-plugins
 .flutter-plugins-dependencies
 pubspec.lock          # app (not a published package) — lock is regenerated

@@ -126,7 +126,9 @@ class VertexColorizer {
           var vz = f.cameraPositionWorld.z - pw.z;
           final vlen = math.sqrt(vx * vx + vy * vy + vz * vz);
           if (vlen > 1e-6) {
-            vx /= vlen; vy /= vlen; vz /= vlen;
+            vx /= vlen;
+            vy /= vlen;
+            vz /= vlen;
           }
           final facing = nx * vx + ny * vy + nz * vz;
           if (facing <= 0.05) continue; // camera sees the back of this vertex
@@ -163,6 +165,7 @@ class VertexColorizer {
       {double maxDepth = 6.0}) {
     final r = colorize(mesh, frames, maxDepth: maxDepth);
     return MeshData(
+      extractionTruncated: mesh.extractionTruncated,
       positions: mesh.positions,
       indices: mesh.indices,
       normals: mesh.hasNormals ? mesh.normals : null,

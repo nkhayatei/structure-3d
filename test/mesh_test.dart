@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:structura/capture/capture_channel.dart';
@@ -26,6 +27,30 @@ MeshData _cube() {
 }
 
 void main() {
+  test('glTF exports JSON with a decodable embedded geometry buffer', () {
+    final mesh = _cube();
+    final json = jsonDecode(GltfExporter.encodeGltf(mesh)) as Map;
+    expect(json['asset']['version'], '2.0');
+    final buffer = (json['buffers'] as List).single as Map;
+    final uri = Uri.parse(buffer['uri'] as String);
+    final bytes = uri.data!.contentAsBytes();
+    expect(bytes.length, buffer['byteLength']);
+    final data = ByteData.sublistView(Uint8List.fromList(bytes));
+    for (var i = 0; i < mesh.positions.length; i++) {
+      expect(data.getFloat32(i * 4, Endian.little), mesh.positions[i]);
+    }
+  });
+
+  test('weld preserves distant cells whose old XOR hashes collide', () {
+    final mesh = MeshData(
+      positions: Float32List.fromList([1, 2, 3, -1, -2, 3, 0, 0, 0]),
+      indices: Uint32List.fromList([0, 1, 2]),
+    );
+    final result = MeshOptimizer.weld(mesh, epsilon: 1);
+    expect(result.vertexCount, 3);
+    expect(result.triangleCount, 1);
+  });
+
   group('MeshData', () {
     test('counts and bounds', () {
       final m = _cube();
@@ -43,7 +68,9 @@ void main() {
       final m = MeshOptimizer.recomputeNormals(_cube());
       expect(m.hasNormals, isTrue);
       for (var v = 0; v < m.vertexCount; v++) {
-        final x = m.normals[v * 3], y = m.normals[v * 3 + 1], z = m.normals[v * 3 + 2];
+        final x = m.normals[v * 3],
+            y = m.normals[v * 3 + 1],
+            z = m.normals[v * 3 + 2];
         final len = (x * x + y * y + z * z);
         expect(len, closeTo(1, 1e-3));
       }
@@ -56,8 +83,29 @@ void main() {
     });
 
     test('decimate reduces triangle count', () {
-      final m = MeshOptimizer.decimate(_cube(), targetRatio: 0.3);
-      expect(m.triangleCount, lessThan(12));
+      // A minimal cube has no redundant tessellation to remove. Use a dense
+      // measured panel to exercise actual vertex clustering instead.
+      final positions = <double>[], indices = <int>[];
+      for (var y = 0; y <= 20; y++) {
+        for (var x = 0; x <= 20; x++) {
+          positions.addAll([x / 20, y / 20, 0]);
+        }
+      }
+      for (var y = 0; y < 20; y++) {
+        for (var x = 0; x < 20; x++) {
+          final a = y * 21 + x;
+          indices.addAll([a, a + 1, a + 22, a, a + 22, a + 21]);
+        }
+      }
+      final m = MeshOptimizer.decimate(
+          MeshData(
+            positions: Float32List.fromList(positions),
+            indices: Uint32List.fromList(indices),
+          ),
+          targetRatio: .3);
+      expect(m.triangleCount, greaterThan(0));
+      expect(m.triangleCount, lessThan(800));
+      expect(m.dimensions().x, greaterThan(.9));
     });
 
     test('autoClean returns a valid indexed mesh with normals', () {
@@ -102,6 +150,14 @@ void main() {
   });
 
   group('MeshCodec round-trip', () {
+    test('native truncation survives decoding and surface cleanup', () {
+      final blob = _packMesh(_cube());
+      ByteData.sublistView(blob).setUint32(12, 4, Endian.little);
+      final mesh = MeshCodec.decodeMesh(blob);
+      expect(mesh.extractionTruncated, isTrue);
+      final cleaned = MeshOptimizer.autoClean(mesh);
+      expect(cleaned.extractionTruncated, isTrue);
+    });
     test('mesh survives encode → decode via the STM1 blob', () {
       // build an STM1 blob the way the export service does, decode it back
       final m = MeshOptimizer.recomputeNormals(_cube());

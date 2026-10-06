@@ -1,7 +1,10 @@
 # Structura — Architecture
 
-One Flutter app, two native capture plugins. Everything after capture is shared
-Dart so iOS and Android behave identically.
+One Flutter app, two native capture plugins. Cleanup, viewing and export share
+the Dart implementation. Android object capture uses local multi-view photo
+reconstruction; Android room capture uses Raw Depth. iOS uses ARKit on LiDAR
+devices. The Android photo adapter is not yet implemented/tested on iOS. See
+[the capture contract and validation limits](CAPTURE-PERFORMANCE.md).
 
 ## Data flow
 
@@ -20,7 +23,7 @@ Dart so iOS and Android behave identically.
                  │  MeshCodec.decode → MeshData / PointCloud     │
                  │  ScanProcessor   (raw→clean, on an isolate)   │
                  │    └ MeshOptimizer (weld/islands/decimate/norm)│
-                 │  GL viewer       (orbit / shade)              │
+                 │  Depth-buffer viewer (orbit / shade)          │
                  │  Exporters       (OBJ/glTF/GLB/PLY/STL)       │
                  │  ExportService   (share sheet + save Photos)  │
                  │  USDZ ─── MethodChannel "structura/export" ──►│ native USDZ
@@ -35,9 +38,16 @@ Dart so iOS and Android behave identically.
 |--------|-----------|---------|
 | `querySupport` | Dart → native | Can this device capture depth, and at what quality? |
 | `start` | Dart → native | Begin a session (`voxelSize` arg). |
+| `startRecording` | Dart → native | Record after readiness; optional object size and planar completion. |
 | `pause` / `resume` | Dart → native | Hold / continue without discarding geometry. |
 | `finish` | Dart → native | Fuse + return the completed scan (STM1 mesh + STC1 cloud). |
+| `prepareFinish` / `setCaptureName` | Dart → native | Freeze and save sources, then name the scan before reconstruction. |
+| `queryTorchSupport` / `setTorch` | Dart → native | Active-camera capability check and on/off torch control. |
 | `cancel` | Dart → native | Discard. |
+| `listPhotoCaptures` / `capturePreview` | Dart → native | Android: browse source packages retained on the phone. |
+| `reconstructSavedCapture` | Dart → native | Android: rebuild privately on the phone, preserving sources. |
+| `loadSavedCapture` | Dart → native | Android: open a cached reconstruction or the original model without repeating reconstruction. |
+| `deleteSavedCapture` | Dart → native | Android: delete the explicitly selected private source/model package, after UI confirmation. |
 | events stream | native → Dart | `{ coverage, frameCount, vertexCount, preview? }` ~6×/s. |
 
 **Why one binary blob, not per-vertex calls:** a room scan is 100k–1M vertices.
@@ -81,7 +91,7 @@ honestly labelled *Simulated*. `test/pipeline_test.dart` runs this end to end.
 
 **STM1 (mesh):** `magic u32 | vCount u32 | iCount u32 | flags u32 | positions
 vCount·3 f32 | [normals vCount·3 f32] | [colors vCount·4 u8] | indices iCount
-u32`. flags bit0 = normals, bit1 = colors.
+u32`. flags bit0 = normals, bit1 = colors, bit2 = extraction truncated.
 
 **STC1 (cloud):** `magic u32 | pCount u32 | flags u32 | positions pCount·3 f32 |
 [colors pCount·4 u8] | [confidence pCount f32]`. flags bit0 = colors, bit1 = conf.
@@ -123,17 +133,24 @@ for: it **samples per-vertex colors** by projecting each mesh vertex into the
 captured camera image (`ColorSampler`, BT.601 YCbCr→RGB), and **fuses a colored,
 confidence-weighted point cloud** from `sceneDepth` (unproject depth pixels →
 world). So STM1 now carries colors (flags bit1) and STC1 is populated — the
-confidence heatmap view and point-cloud export finally have real data.
+point-cloud export retains measured sensor confidence; the viewer colours height and does not claim accuracy from arbitrary colours.
 
-## 3D viewport (`lib/ui/mesh_view.dart` + `camera_math.dart`)
+## 3D viewport (`lib/ui/mesh_view.dart`, `surface_rasterizer.dart`, `camera_math.dart`)
 
-A **software renderer** — deliberately no GL plugin / platform texture, so it runs
-identically on iOS, Android, and the simulator, and an off-screen render for
-"Save to Photos" is free (`ui.PictureRecorder → toImage`).
+A shared software renderer with no platform-specific GPU dependency. Pixel
+rasterization runs in a background isolate; Flutter displays the resulting image.
+Android is device-tested; the shared implementation is available to iOS, whose
+device performance still needs testing.
 
-- Projects verts through an orbit camera, **depth-sorts triangles** (painter's
-  algorithm), back-face culls in screen space, shades with a headlight lambert.
-- Modes: **solid · wireframe · points · confidence**. Above 60k triangles it
+- Solid/height modes use a **per-pixel depth buffer**, near-plane clipping and
+  perspective-correct measured colours. Both sides of open surfaces remain
+  visible. A centroid sort cannot correctly occlude intersecting scan faces.
+- The interactive frame is capped at 720 pixels along its longest edge. Only
+  one raster job runs at a time; gesture updates coalesce. Wire and point modes
+  retain the canvas renderer. Mobile orbit frame times need device measurement.
+- Photo models initially face a recorded source camera, when that metadata is
+  available. A generic world bearing can expose an unobserved backside first.
+- Modes: **solid · wireframe · points · height**. Above 200k triangles it
   auto-drops to points so the UI stays smooth (the export is unaffected).
 - **Framing** fits the model's bounding sphere to the FOV (`CameraMath.fitDistance`
   uses `radius / tan(fov/2)`), so any scan is framed regardless of size; `distance`
@@ -142,8 +159,21 @@ identically on iOS, Android, and the simulator, and an off-screen render for
   (`test/camera_math_test.dart`) — the perspective matrix's w/z term placement is
   load-bearing (swapping them blows the projection up ~16×), so it's pinned.
 
-`renderScanToPng(scan)` runs the same painter with a fixed 3/4 camera → PNG bytes
-for `ExportService.saveRenderToPhotos`.
+`renderScanToPng(scan)` uses the same depth renderer and recorded initial bearing
+for `ExportService.saveRenderToPhotos`; explicit mode/yaw/pitch overrides support
+diagnostic previews. It does not add geometry or fill unmeasured holes.
+
+Static-object progress optionally carries `viewSectors` (12 bearing bins) and
+`largestViewGapDegrees`, measured from retained RGB keyframe positions around
+the estimated target. Older events omit them. The capture UI wraps the guidance
+on narrow screens and does not treat it as completed or accurate surface area.
+Head/environment do not display this object orbit estimate.
+
+Object photo TSDF reports disclose isolated sample interpolation and the
+maximum measured bracket span. Head bypasses object support/foreground
+segmentation, denoising and interpolation. Developer `PhotoReplayTest` may
+compare captured/refined poses or fusion settings entirely on the device;
+these comparisons preserve the original model and latest pointer.
 
 ## Export (`lib/export/`)
 

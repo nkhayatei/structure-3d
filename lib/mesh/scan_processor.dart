@@ -37,7 +37,21 @@ class ScanProcessor {
     // weld tight and keep small features; depth-from-motion is noisy, so we weld
     // looser and cull more aggressively. This is the "knows what to process" part
     // — the decision the raw hand-off never made.
-    final params = _ProcessParams.forQuality(scan.quality);
+    final sharedSurface = scan.reconstructionReport?['surfaceExtraction'] ==
+        'observedMarchingTetrahedra';
+    final params = scan.objectSizeMeters != null && scan.objectSizeMeters! > 0
+        ? _ProcessParams(
+            // Native tetrahedra already share exact edge vertices. Quantising
+            // them a second time collapses small valid faces and pinches holes.
+            weldEpsilon: sharedSurface
+                ? 0
+                : (scan.objectSizeMeters! / 300).clamp(0.0005, 0.002),
+            // A small measured face must not be erased because the support
+            // surface happens to have a much larger component.
+            minIslandTriangles: 2,
+            triangleBudget: 120000,
+          )
+        : _ProcessParams.forQuality(scan.quality);
 
     onStage?.call(ProcessStage.preparing);
     final request = _ProcessRequest(
@@ -58,10 +72,15 @@ class ScanProcessor {
       id: scan.id,
       createdAt: scan.createdAt,
       quality: scan.quality,
+      objectSizeMeters: scan.objectSizeMeters,
+      reconstructionReport: scan.reconstructionReport,
+      kind: scan.kind,
+      headProfile: scan.headProfile,
       name: scan.name,
       gravityAligned: scan.gravityAligned,
       pointCloud: scan.pointCloud,
       mesh: MeshData(
+        extractionTruncated: scan.mesh.extractionTruncated,
         positions: result.positions,
         indices: result.indices,
         normals: result.normals,
@@ -75,6 +94,8 @@ class ScanProcessor {
   static Future<MeshData> reclean(
     MeshData mesh, {
     int triangleBudget = 150000,
+    double? objectSizeMeters,
+    bool preserveTopology = false,
   }) async {
     if (mesh.isEmpty) return mesh;
     final request = _ProcessRequest(
@@ -83,13 +104,19 @@ class ScanProcessor {
       normals: mesh.normals,
       colors: mesh.colors,
       params: _ProcessParams(
-        weldEpsilon: 0.002,
-        minIslandTriangles: 40,
+        weldEpsilon: preserveTopology
+            ? 0
+            : objectSizeMeters != null && objectSizeMeters > 0
+                ? (objectSizeMeters / 300).clamp(0.0005, 0.002)
+                : 0.002,
+        minIslandTriangles:
+            objectSizeMeters != null && objectSizeMeters > 0 ? 2 : 40,
         triangleBudget: triangleBudget,
       ),
     );
     final r = await compute(_runProcess, request);
     return MeshData(
+      extractionTruncated: mesh.extractionTruncated,
       positions: r.positions,
       indices: r.indices,
       normals: r.normals,
@@ -189,10 +216,15 @@ _ProcessResult _runProcess(_ProcessRequest req) {
     colors: req.colors.isEmpty ? null : req.colors,
   );
 
-  m = MeshOptimizer.weld(m, epsilon: p.weldEpsilon);
+  if (p.weldEpsilon > 0) {
+    m = MeshOptimizer.weld(m, epsilon: p.weldEpsilon);
+  }
   m = MeshOptimizer.removeSmallIslands(m, minTriangles: p.minIslandTriangles);
   if (m.triangleCount > p.triangleBudget) {
-    m = MeshOptimizer.decimate(m, targetRatio: p.triangleBudget / m.triangleCount);
+    m = MeshOptimizer.decimate(
+      m,
+      targetRatio: p.triangleBudget / m.triangleCount,
+    );
   }
   m = MeshOptimizer.recomputeNormals(m);
 
