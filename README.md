@@ -1,4 +1,5 @@
-# Structura
+# Structura (structure-3d)
+Scan3D - PHP portal + Flutter app + C++ (monorepo)
 
 **Scan real structures with your phone's depth sensor, view them in 3D, clean the
 data, and export to every tool you use.** One app, both platforms — iPhone
