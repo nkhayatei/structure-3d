@@ -138,6 +138,10 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
       }
       captureName = name
       result(nil)
+    case "cancelReconstruction":
+      // Current iOS finish has no asynchronous native photo worker. Dart owns
+      // cancellation of its post-processing isolate on both platforms.
+      result(false)
     case "cancel":
       _ = try? setTorch(false)
       recording = false
@@ -324,7 +328,9 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     var targetVisible = true
     if tracking, let point = measuredObjectCenter(frame: frame, guidance: true) {
       if let target = guidancePoint, objectSizeMeters != nil {
-        targetVisible = simd_distance(point, target) <= (objectSizeMeters ?? 0.3) + 0.03
+        // The stored target is a surface point. Opposite cube corners can be
+        // sqrt(3) * side apart; side alone rejects legitimate orbit views.
+        targetVisible = simd_distance(point, target) <= sqrt(Float(3)) * (objectSizeMeters ?? 0.3) + 0.03
       }
       if targetVisible {
         let c = frame.camera.transform.columns.3
@@ -346,7 +352,7 @@ final class StructuraCapturePlugin: NSObject, FlutterPlugin, ARSessionDelegate {
     let lower = guidanceReference.map { max(0.08, $0 - tolerance!) }
     let upper = guidanceReference.map { min(5, $0 + tolerance!) }
     if !tracking { guidanceState = "trackingLost" }
-    else if !targetVisible { guidanceState = "targetLost" }
+    else if !targetVisible { guidanceState = "surfaceUncertain" }
     else if let distance = distance {
       if let lower = lower, let upper = upper {
         if guidanceState == "tooClose" && distance < lower + 0.008 { guidanceState = "tooClose" }

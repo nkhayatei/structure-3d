@@ -13,6 +13,8 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       switch (call.method) {
+        case 'openMvsAvailable':
+          return false;
         case 'listPhotoCaptures':
           return [
             {'id': 'scan_20990101_000002', 'frames': 12},
@@ -51,7 +53,8 @@ void main() {
       find.byType(DropdownButton<PhotoCapture>),
     );
     expect(dropdown.items, hasLength(1));
-    expect(find.text('scan_20990101_000001 · شیء ثابت · 8 عکس'), findsOneWidget);
+    expect(
+        find.text('scan_20990101_000001 · شیء ثابت · 8 عکس'), findsOneWidget);
     await tester.tap(find.text('حذف اسکن انتخاب‌شده'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('حذف اسکن'));

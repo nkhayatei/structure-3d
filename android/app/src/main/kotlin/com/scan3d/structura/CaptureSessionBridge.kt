@@ -53,9 +53,9 @@ object CaptureSessionBridge {
     view?.resumeSession()
   }
 
-  fun finish(): Map<String, Any?> {
+  fun finish(job: ReconstructionWorker.Job? = null): Map<String, Any?> {
     pendingStart = false
-    return view?.finishSession() ?: emptyFinish()
+    return view?.finishSession(job) ?: emptyFinish()
   }
 
   fun prepareFinish(): String = view?.prepareFinishSession()

@@ -1,6 +1,17 @@
 import 'package:flutter/material.dart';
 import '../capture/capture_channel.dart';
 
+Color captureDistanceColor(CaptureGuidance guidance) {
+  if (guidance.focusState == 'changed') return Colors.redAccent;
+  return switch (guidance.state) {
+    'trackingLost' || 'tooClose' || 'tooFar' => Colors.redAccent,
+    'good' when guidance.distanceMeters != null => Colors.greenAccent,
+    'measuring' when guidance.distanceMeters != null && guidance.stable =>
+      Colors.greenAccent,
+    _ => Colors.white70,
+  };
+}
+
 class CaptureGuidancePanel extends StatelessWidget {
   const CaptureGuidancePanel({
     super.key,
@@ -16,27 +27,36 @@ class CaptureGuidancePanel extends StatelessWidget {
         guidance.distanceMeters!.isFinite &&
         guidance.distanceMeters! > 0 &&
         ['good', 'tooClose', 'tooFar', 'measuring'].contains(guidance.state);
-    final color = guidance.focusState == 'changed'
-        ? Colors.redAccent
-        : switch (guidance.state) {
-            'good' => Colors.greenAccent,
-            'tooClose' || 'tooFar' => Colors.orangeAccent,
-            'trackingLost' || 'targetLost' => Colors.redAccent,
-            _ => Colors.white70,
-          };
+    final color = captureDistanceColor(guidance);
+    final focusColor = switch (guidance.focusState) {
+      'locked' || 'fixed' => Colors.greenAccent,
+      'changed' => Colors.redAccent,
+      'locking' => Colors.amberAccent,
+      _ => Colors.white70,
+    };
     final instruction = guidance.focusState == 'changed'
-        ? 'ثبت متوقف شد؛ اسکن را تمام کنید و برای ادامه اسکن تازه‌ای بگیرید'
+        ? (recording
+            ? 'فوکوس تغییر کرد؛ ثبت متوقف شد'
+            : 'ثبت متوقف شد؛ اسکن را تمام کنید و برای ادامه اسکن تازه‌ای بگیرید')
         : switch (guidance.state) {
             'good' => 'فاصله را حفظ کنید',
             'tooClose' => 'بیش از حد نزدیک؛ کمی دور شوید',
             'tooFar' => 'بیش از حد دور؛ کمی نزدیک شوید',
-            'trackingLost' => 'ردیابی قطع شد؛ گوشی را آرام حرکت دهید',
-            'targetLost' => 'نشانگر را دوباره روی همان سوژه قرار دهید',
+            'trackingLost' => recording
+                ? 'ردیابی قطع شد'
+                : 'ردیابی قطع شد؛ گوشی را آرام حرکت دهید',
+            'surfaceUncertain' || 'targetLost' => recording
+                ? 'فاصله نامشخص؛ ثبت عکس ادامه دارد'
+                : 'فاصله‌سنج دادهٔ کافی از سوژه ندارد',
             'unavailable' => 'اندازه‌گیری عمق در این دوربین در دسترس نیست',
             'measuring' => guidance.stable
-                ? 'سوژه واضح و کامل در کادر باشد؛ سپس ضبط را بزنید'
+                ? (recording
+                    ? 'سطح سوژه ردیابی شد'
+                    : 'سوژه واضح و کامل در کادر باشد؛ سپس ضبط را بزنید')
                 : 'گوشی را لحظه‌ای ثابت نگه دارید',
-            _ => 'نشانگر روی سوژه؛ گوشی را آرام به طرفین حرکت دهید',
+            _ => recording
+                ? 'فاصله نامشخص؛ ثبت عکس ادامه دارد'
+                : 'عمق کافی نیست؛ گوشی را آرام به طرفین حرکت دهید',
           };
     final focus = switch (guidance.focusState) {
       'locked' => 'فوکوس قفل است',
@@ -54,7 +74,7 @@ class CaptureGuidancePanel extends StatelessWidget {
         decoration: BoxDecoration(
           color: const Color(0xE6151B24),
           borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: color.withValues(alpha: .6)),
+          border: Border.all(color: color, width: 2),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -77,8 +97,8 @@ class CaptureGuidancePanel extends StatelessWidget {
                         ? '${(guidance.distanceMeters! * 100).round()} cm'
                         : '—',
                     textDirection: TextDirection.ltr,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: color,
                       fontSize: 25,
                       fontWeight: FontWeight.w700,
                     ),
@@ -86,10 +106,10 @@ class CaptureGuidancePanel extends StatelessWidget {
                 ),
               ],
             ),
-            const Text(
-              'فاصله تا سطح سوژه',
+            Text(
+              'فاصلهٔ تقریبی تا سطح سوژه',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.white70, fontSize: 12),
+              style: TextStyle(color: color, fontSize: 12),
             ),
             const SizedBox(height: 4),
             Text(
@@ -106,37 +126,50 @@ class CaptureGuidancePanel extends StatelessWidget {
               SizedBox(
                 height: 16,
                 width: double.infinity,
-                child: CustomPaint(
-                  painter: _DistanceScale(guidance, measured, color),
+                child: TweenAnimationBuilder<double>(
+                  key: const ValueKey('capture-distance-scale'),
+                  tween: Tween(
+                      end: guidance.distanceMeters ??
+                          guidance.referenceMeters ??
+                          0),
+                  duration: const Duration(milliseconds: 150),
+                  builder: (context, distance, child) => CustomPaint(
+                    painter:
+                        _DistanceScale(guidance, measured, color, distance),
+                  ),
                 ),
               ),
               Text(
                 'بازهٔ حفظ فاصله: ${(guidance.minMeters! * 100).round()} تا '
                 '${(guidance.maxMeters! * 100).round()} سانتی‌متر',
-                style: const TextStyle(color: Colors.white70, fontSize: 11),
+                style: TextStyle(color: color, fontSize: 11),
               ),
             ],
-            const SizedBox(height: 5),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  guidance.focusState == 'locked'
-                      ? Icons.lock
-                      : Icons.camera_alt_outlined,
-                  size: 13,
-                  color: Colors.white70,
-                ),
-                const SizedBox(width: 5),
-                Flexible(
-                  child: Text(
-                    '$focus · ${guidance.source == 'arcoreComputedDepthSurface' ? 'برآورد عمق ARCore' : 'فاصله تقریبی تا سطح'}',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.white70, fontSize: 10),
+            ...[
+              const SizedBox(height: 5),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(
+                    guidance.focusState == 'locked'
+                        ? Icons.lock
+                        : Icons.camera_alt_outlined,
+                    size: 13,
+                    color: focusColor,
                   ),
-                ),
-              ],
-            ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      recording
+                          ? focus
+                          : '$focus · ${guidance.source == 'arcoreComputedDepthSurface' ? 'برآورد عمق ARCore' : 'فاصله تقریبی تا سطح'}',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: focusColor, fontSize: 11),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ],
         ),
       ),
@@ -145,10 +178,11 @@ class CaptureGuidancePanel extends StatelessWidget {
 }
 
 class _DistanceScale extends CustomPainter {
-  _DistanceScale(this.guide, this.measured, this.color);
+  _DistanceScale(this.guide, this.measured, this.color, this.distance);
   final CaptureGuidance guide;
   final bool measured;
   final Color color;
+  final double distance;
   @override
   void paint(Canvas canvas, Size size) {
     // Keep a fixed scale around the locked reference; do not move the green band.
@@ -171,7 +205,7 @@ class _DistanceScale extends CustomPainter {
     paint.color = Colors.greenAccent.withValues(alpha: .7);
     canvas.drawRect(Rect.fromLTRB(position(lo), 5, position(hi), 11), paint);
     if (!measured) return;
-    final x = position(guide.distanceMeters!);
+    final x = position(distance);
     paint.color = color;
     canvas.drawPath(
       Path()

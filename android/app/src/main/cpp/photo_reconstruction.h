@@ -8,4 +8,5 @@
 void reconstructPhotos(const std::string& input, const std::string& output,
                        float selectionSize, const std::function<void(int,int)>& progress = {},
                        bool completePlanarSurfaces = false, bool headMode = false,
-                       bool refinePoses = true, bool reviewFusion = false);
+                       bool refinePoses = true, bool reviewFusion = false,
+                       bool prepareTexture = false);

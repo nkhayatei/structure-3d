@@ -13,7 +13,10 @@ import java.nio.ByteOrder
 object PhotoReconstructor {
     init { System.loadLibrary("opencv_java4"); System.loadLibrary("structura_mesher") }
     interface Progress { fun onProgress(completed: Int, total: Int) }
-    @JvmStatic private external fun reconstructNative(input: String, output: String, size: Float, progress: Progress?, planarSurfaces: Boolean, headMode: Boolean, refinePoses: Boolean, reviewFusion: Boolean)
+    @JvmStatic private external fun reconstructNative(input: String, output: String, size: Float, progress: Progress?, planarSurfaces: Boolean, headMode: Boolean, refinePoses: Boolean, reviewFusion: Boolean, prepareTexture: Boolean)
+    @JvmStatic private external fun prepareOpenMvsNative(input: String, output: String, size: Float)
+    /** Developer verification of exact SGM aggregation and phone timings. */
+    @JvmStatic external fun stereoAggregationRuntimeInfo(): DoubleArray
 
     fun report(directory: File): String? {
         val file = File(directory, "photo_report.json").takeIf { it.isFile } ?: return null
@@ -35,13 +38,14 @@ object PhotoReconstructor {
 
     fun reconstruct(directory: File, size: Float, progress: Progress? = null,
                     outputDirectory: File = directory, planarSurfaces: Boolean = false, headMode: Boolean = false,
-                    context: Context, refinePoses: Boolean = true, reviewFusion: Boolean = false): Pair<ByteArray, ByteArray> = ReconstructionPower.withAwakeCpu(context) {
-        reconstructSources(directory, size, progress, outputDirectory, planarSurfaces, headMode, refinePoses, reviewFusion)
+                    context: Context, refinePoses: Boolean = true, reviewFusion: Boolean = false, prepareTexture: Boolean = false): Pair<ByteArray, ByteArray> = ReconstructionPower.withAwakeCpu(context) {
+        reconstructSources(directory, size, progress, outputDirectory, planarSurfaces, headMode, refinePoses, reviewFusion, prepareTexture=prepareTexture)
     }
 
     private fun reconstructSources(directory: File, size: Float, progress: Progress?,
                     outputDirectory: File = directory, planarSurfaces: Boolean = false, headMode: Boolean = false,
-                    refinePoses: Boolean = true, reviewFusion: Boolean = false): Pair<ByteArray, ByteArray> {
+                    refinePoses: Boolean = true, reviewFusion: Boolean = false,
+                    prepareOpenMvs: Boolean = false, prepareTexture: Boolean = false): Pair<ByteArray, ByteArray> {
         val records = File(directory, "poses/trajectory.jsonl").readLines()
             .filter { it.isNotBlank() }.map { JSONObject(it) }
             .associateBy { it.getInt("frame") }.values.sortedBy { it.getLong("timestamp") }
@@ -75,11 +79,15 @@ object PhotoReconstructor {
             }
         }
         try {
+            if (prepareOpenMvs) {
+                prepareOpenMvsNative(input.absolutePath, outputDirectory.absolutePath, size)
+                return ByteArray(0) to ByteArray(0)
+            }
             if (reviewFusion && !headMode) {
                 for (name in listOf("coarse", "short-band", "coarse-short-band", "unsmoothed"))
                     File(outputDirectory, "fusion-$name").mkdirs()
             }
-            reconstructNative(input.absolutePath, outputDirectory.absolutePath, size, progress, planarSurfaces && !headMode, headMode, refinePoses, reviewFusion)
+            reconstructNative(input.absolutePath, outputDirectory.absolutePath, size, progress, planarSurfaces && !headMode, headMode, refinePoses, reviewFusion, prepareTexture)
         } catch (e: Exception) {
             File(outputDirectory, "photo_error.json").writeText(JSONObject().put("error", e.message).toString())
             val explanation = when {
@@ -97,4 +105,11 @@ object PhotoReconstructor {
         }
         return File(outputDirectory, "photo_mesh.stm1").readBytes() to File(outputDirectory, "photo_cloud.stc1").readBytes()
     }
+
+    /** Prepares calibrated photos and feature tracks only; dense reconstruction runs in OpenMVS. */
+    fun prepareOpenMvs(directory: File, size: Float, output: File, context: Context) =
+        ReconstructionPower.withAwakeCpu(context) {
+            require(output.canonicalFile.parentFile == directory.canonicalFile && output != directory)
+            reconstructSources(directory, size, null, output, prepareOpenMvs = true)
+        }
 }

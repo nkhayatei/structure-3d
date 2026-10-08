@@ -9,6 +9,7 @@ internal class YuvSnapshot(
     private val u: YuvPlaneSnapshot,
     private val v: YuvPlaneSnapshot,
 ) {
+    fun photoQuality(): PhotoFrameQuality = PhotoFrameQuality.analyze(width,height,y)
     fun toNv21(): ByteArray {
         val result = ByteArray(width * height * 3 / 2)
         var offset = 0

@@ -140,6 +140,14 @@ internal class SharedFocusCamera(private val context: Context, private val ar: S
             try {
                 check(SystemClock.elapsedRealtime()-lastResultMs<700) { "Camera metadata is not ready" }
                 state="locking";pending=done;stableLockedFrames=0;lockTriggered=false;lockAttempts=0
+                // A reopened shared camera can retain a locked HAL AF state from
+                // the preceding session. Clear that inherited lock before waiting
+                // for passive focus; otherwise START is never armed.
+                if(autofocusState==CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ||
+                   autofocusState==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) {
+                    trigger(CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                    stablePassiveFrames=0
+                }
                 armLockWhenFocused()
                 handler.postDelayed({
                     val waiting=pending

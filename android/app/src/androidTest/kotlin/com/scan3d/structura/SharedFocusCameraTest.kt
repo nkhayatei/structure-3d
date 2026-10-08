@@ -29,6 +29,7 @@ import javax.microedition.khronos.opengles.GL10
 class SharedFocusCameraTest {
     @Test fun locksCurrentFocusWithoutLosingCalibratedPhotoOrDepth() {
         val instrumentation=InstrumentationRegistry.getInstrumentation()
+        val exclusiveDepth=InstrumentationRegistry.getArguments().getString("exclusiveDepth")=="true"
         val foreground=ActivityScenario.launch(MainActivity::class.java)
         // Finish Flutter's initial capability probe before opening another AR session.
         SystemClock.sleep(2000)
@@ -52,14 +53,17 @@ class SharedFocusCameraTest {
             private var lastStatusMs=0L
             val guide=CaptureDistanceGuide()
             val surfaceProbe=DepthSurfaceProbe()
+            val photoProbe=PhotoSurfaceProbe()
             @Volatile var photoVerified=false
             @Volatile var depthAvailable=false
             @Volatile var distanceSamples=0
             @Volatile var computedSurfaceSamples=0
+            @Volatile var photoSurfaceSamples=0
             @Volatile var rawUpdates=0
             @Volatile var maxConfidentCenter=0
             @Volatile var maxValidCenter=0
             @Volatile var depthSummary="none"
+            @Volatile var computedSummary="none"
             @Volatile var globalConfidencePeak=0
             @Volatile var globalConfidentPixels=0
             @Volatile var confidenceLayout="none"
@@ -68,20 +72,26 @@ class SharedFocusCameraTest {
             @Volatile var trackingReason="initializing"
             @Volatile var referenceRequested=false
             @Volatile var goodGuideEvents=0
+            private var cameraOrigin: com.google.ar.core.Anchor?=null
+            @Volatile var translationMeters=0f
+            @Volatile var centralFeatures="none"
             override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
                 try {
                     background.createOnGlThread()
-                    val s=Session(activity,setOf(Session.Feature.SHARED_CAMERA));ar=s
+                    val s=if(exclusiveDepth)Session(activity) else Session(activity,setOf(Session.Feature.SHARED_CAMERA));ar=s
                     PhotoCameraConfig.configure(s)
                     assertEquals(Config.DepthMode.AUTOMATIC,s.config.depthMode)
                     s.setCameraTextureName(background.textureId)
                     s.setDisplayGeometry(activity.display?.rotation ?: 0,width,height)
-                    val c=SharedFocusCamera(activity,s);control=c
-                    c.open({ view.queueEvent {
-                        try { s.resume();c.arResumed();resumed=true }
-                        catch(e: Throwable){failure.set(e)}
-                        ready.countDown()
-                    } },{ error -> failure.set(error);ready.countDown() })
+                    if(exclusiveDepth) { s.resume();resumed=true;ready.countDown() }
+                    else {
+                        val c=SharedFocusCamera(activity,s);control=c
+                        c.open({ view.queueEvent {
+                            try { s.resume();c.arResumed();resumed=true }
+                            catch(e: Throwable){failure.set(e)}
+                            ready.countDown()
+                        } },{ error -> failure.set(error);ready.countDown() })
+                    }
                 } catch(e: Throwable){failure.set(e);ready.countDown()}
             }
             override fun onSurfaceChanged(gl: GL10?, w: Int,h: Int) {
@@ -101,6 +111,13 @@ class SharedFocusCameraTest {
                     sensorTimestamp=frame.androidCameraTimestamp
                     val tracking=frame.camera.trackingState==TrackingState.TRACKING
                     trackingReason=if(tracking)"TRACKING" else frame.camera.trackingFailureReason.toString()
+                    if(tracking) {
+                        val origin=cameraOrigin ?: s.createAnchor(frame.camera.pose).also { cameraOrigin=it }
+                        if(origin.trackingState==TrackingState.TRACKING) {
+                            val position=origin.pose.inverse().compose(frame.camera.pose).translation
+                            translationMeters=maxOf(translationMeters,kotlin.math.sqrt(position.sumOf { (it*it).toDouble() }).toFloat())
+                        }
+                    }
                     val now=SystemClock.elapsedRealtime()
                     if(now-lastPhotoMs>=200) {
                         lastPhotoMs=now
@@ -112,6 +129,16 @@ class SharedFocusCameraTest {
                     }
                     if(tracking && now-lastSampleMs>=100) {
                         lastSampleMs=now
+                        frame.acquirePointCloud().use { cloud ->
+                            val depths=ArrayList<Float>()
+                            val p=cloud.points;val inverse=frame.camera.pose.inverse()
+                            for(i in p.position() until p.limit()-3 step 4)if(p[i+3]>=.5f) {
+                                val v=inverse.transformPoint(floatArrayOf(p[i],p[i+1],p[i+2]));val z=-v[2]
+                                if(z in .08f..5f && kotlin.math.abs(v[0])<z*.08f && kotlin.math.abs(v[1])<z*.08f)depths.add(z)
+                            }
+                            depths.sort()
+                            centralFeatures="count=${depths.size} axialMeters=$depths"
+                        }
                         try { frame.acquireRawDepthImage16Bits().use { d ->
                             depthAvailable=true
                             if(d.timestamp!=lastDepthTime) {
@@ -148,19 +175,32 @@ class SharedFocusCameraTest {
                                         }
                                         maxValidCenter=maxOf(maxValidCenter,valid);maxConfidentCenter=maxOf(maxConfidentCenter,confident)
                                         depthSummary="${d.width}x${d.height} uv=${uv[0]},${uv[1]} valid=$valid confident=$confident mm=$minMm..$maxMm"
-                                        val sample=TargetDepthSampler.sample(dp.buffer,cp.buffer,d.width,d.height,dp.rowStride,dp.pixelStride,
-                                            cp.rowStride,cp.pixelStride,k.focalLength[0]*sx,k.focalLength[1]*sy,k.principalPoint[0]*sx,k.principalPoint[1]*sy,uv[0],uv[1])
-                                        if(sample!=null) {
-                                            distanceSamples++;lastDistance=sample.meters;guide.observe(sample.meters,now)
-                                        } else guide.invalidate()
+
                                     }
                                 }
                             }
                         } } catch(_: NotYetAvailableException) {}
-                        surfaceProbe.sample(frame,width,height,now)?.let {
-                            computedSurfaceSamples++;lastDistance=it.meters
-                            guide.observe(it.meters,now,"arcoreComputedDepthSurface")
-                        }
+                        try { frame.acquireDepthImage16Bits().use { d ->
+                            val uv=FloatArray(2)
+                            frame.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED,floatArrayOf(.5f,.5f),Coordinates2d.TEXTURE_NORMALIZED,uv)
+                            val dp=d.planes[0];val b=dp.buffer
+                            val tx=(uv[0]*d.width).toInt().coerceIn(0,d.width-1)
+                            val ty=(uv[1]*d.height).toInt().coerceIn(0,d.height-1)
+                            val di=ty*dp.rowStride+tx*dp.pixelStride
+                            val mm=if(di+1<b.limit())(b[di].toInt() and 255) or ((b[di+1].toInt() and 255) shl 8) else -1
+                            val k=frame.camera.textureIntrinsics
+                            computedSummary="${d.width}x${d.height} uv=${uv[0]},${uv[1]} centerMm=$mm ageMs=${(frame.timestamp-d.timestamp)/1000000} row=${dp.rowStride} pixel=${dp.pixelStride} offset=${b.position()} texture=${k.imageDimensions.joinToString()} focal=${k.focalLength.joinToString()} principal=${k.principalPoint.joinToString()}"
+                        } } catch(_: NotYetAvailableException) {}
+                        var surface=surfaceProbe.sample(frame,width,height,now)
+                        if(surface==null) { photoProbe.update(frame,now,s);surface=photoProbe.sample(frame,now) }
+                        surface?.let {
+                            when(it.source) {
+                                "confidentRawDepth" -> distanceSamples++
+                                "photoTriangulatedSurface" -> photoSurfaceSamples++
+                                else -> computedSurfaceSamples++
+                            }
+                            lastDistance=it.meters;guide.observe(it.meters,now,it.source)
+                        } ?: guide.missing()
                     }
                     if(!tracking)guide.invalidate()
                     if(referenceRequested && guide.reference==null && guide.stable)guide.lockReference(now)
@@ -175,7 +215,8 @@ class SharedFocusCameraTest {
             }
             fun close() {
                 if(resumed)ar?.pause()
-                control?.close();ar?.close();ar=null;resumed=false
+                cameraOrigin?.detach();cameraOrigin=null
+                photoProbe.close();control?.close();ar?.close();ar=null;resumed=false
             }
         }
         try {
@@ -196,19 +237,32 @@ class SharedFocusCameraTest {
             }
             assertTrue("Camera did not open",ready.await(8,TimeUnit.SECONDS))
             failure.get()?.let { throw it }
-            val c=renderer.control ?: error("Camera control missing")
             val settleUntil=SystemClock.elapsedRealtime()+25000
             while(SystemClock.elapsedRealtime()<settleUntil) {
                 failure.get()?.let { throw it };SystemClock.sleep(50)
             }
             instrumentation.sendStatus(0,Bundle().apply {
+                putString("cameraMode",if(exclusiveDepth)"exclusiveARCore" else "sharedCamera")
+                putString("previewLastSurfaceMeters",renderer.lastDistance.toString())
+                putString("previewPhotoSurfaceSamples",renderer.photoSurfaceSamples.toString())
+                putString("previewPhotoSurfaceState",renderer.photoProbe.status)
                 putString("previewTracking",renderer.trackingReason);putString("previewRawUpdates",renderer.rawUpdates.toString())
+                putString("previewTranslationMeters",renderer.translationMeters.toString())
+                putString("previewCentralFeatures",renderer.centralFeatures)
                 putString("previewSurfaceSamples",renderer.distanceSamples.toString());putString("previewDepthSummary",renderer.depthSummary)
                 putString("previewComputedSurfaceSamples",renderer.computedSurfaceSamples.toString())
                 putString("previewComputedSurfaceState",renderer.surfaceProbe.status)
+                putString("previewComputedSummary",renderer.computedSummary)
                 putString("previewGlobalPeak",renderer.globalConfidencePeak.toString());putString("previewGlobalConfident",renderer.globalConfidentPixels.toString())
                 putString("previewConfidenceLayout",renderer.confidenceLayout)
             })
+            if(exclusiveDepth) {
+                // Diagnostic comparison only: this never claims physical range or
+                // focus-lock accuracy. It reports the same depth probe's inputs.
+                assertTrue("No calibrated camera image",renderer.photoVerified)
+                return
+            }
+            val c=renderer.control ?: error("Camera control missing")
             val before=c.lensDistance ?: error("Missing preview lens position")
             val lock=AtomicReference<Result<Unit>>()
             c.lock { lock.set(it) }
@@ -235,7 +289,11 @@ class SharedFocusCameraTest {
                 putString("distinctHeldFrames",held.toString());putString("holdSeconds","8")
                 putString("rawDepthAvailable",renderer.depthAvailable.toString());putString("validSurfaceSamples",renderer.distanceSamples.toString())
                 putString("computedSurfaceSamples",renderer.computedSurfaceSamples.toString())
+                putString("photoSurfaceSamples",renderer.photoSurfaceSamples.toString())
+                putString("photoSurfaceState",renderer.photoProbe.status)
                 putString("computedSurfaceState",renderer.surfaceProbe.status)
+                putString("computedSummary",renderer.computedSummary)
+                putString("reprojectedSamples",renderer.surfaceProbe.reprojectedSamples.toString())
                 putString("distanceReferenceMeters",renderer.guide.reference.toString());putString("goodGuideEvents",renderer.goodGuideEvents.toString())
                 putString("lastSurfaceMeters",renderer.lastDistance.toString());putString("tracking",renderer.trackingReason)
                 putString("rawUpdates",renderer.rawUpdates.toString());putString("maxValidCenter",renderer.maxValidCenter.toString())
@@ -246,9 +304,17 @@ class SharedFocusCameraTest {
             assertTrue("No calibrated camera image",renderer.photoVerified)
             assertTrue("No distinct confirmed post-lock frames",held>10)
             assertTrue("No depth during interactive capture; check motion and texture",renderer.depthAvailable)
-            assertTrue("No stable measured/estimated surface under crosshair; aim at the subject",renderer.distanceSamples+renderer.computedSurfaceSamples>3)
+            assertTrue("No supported surface under crosshair; aim at the subject",renderer.distanceSamples+renderer.computedSurfaceSamples+renderer.photoSurfaceSamples>3)
             assertNotNull("No stable distance reference",renderer.guide.reference)
             assertTrue("No valid distance-band feedback",renderer.goodGuideEvents>0)
+            InstrumentationRegistry.getArguments().getString("maxDistanceMeters")?.toFloat()?.let { upper ->
+                assertNotNull("No final surface range",renderer.lastDistance)
+                assertTrue("Surface range ${renderer.lastDistance} exceeds known subject range $upper",renderer.lastDistance!!<=upper)
+            }
+            InstrumentationRegistry.getArguments().getString("minDistanceMeters")?.toFloat()?.let { lower ->
+                assertNotNull("No final surface range",renderer.lastDistance)
+                assertTrue("Surface range ${renderer.lastDistance} is below known subject range $lower",renderer.lastDistance!!>=lower)
+            }
             c.unlock();SystemClock.sleep(500)
             assertEquals("auto",c.state)
             assertFalse(c.captureAllowed(SystemClock.elapsedRealtime(),Long.MAX_VALUE))

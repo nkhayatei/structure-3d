@@ -1,5 +1,6 @@
 #include "photo_reconstruction.h"
 #include "tsdf_volume.h"
+#include "photo_sgm.h"
 #include "cap_markers.h"
 #include <opencv2/calib3d.hpp>
 #include <opencv2/features2d.hpp>
@@ -14,6 +15,13 @@
 #include <chrono>
 #include <sstream>
 #include <cstring>
+#ifdef STRUCTURA_OPENMVS_INPUT
+#define _USE_OPENCV
+#define _INTERFACE_NAMESPACE StructuraMvsInput
+#include <MVS/Interface.h>
+#undef _INTERFACE_NAMESPACE
+#undef _USE_OPENCV
+#endif
 #ifdef __ANDROID__
 #include <jni.h>
 #endif
@@ -21,6 +29,8 @@
 namespace {
 using cv::Mat; using cv::Matx33d; using cv::Vec3d;
 struct View {
+    std::string sourcePath;
+    cv::Size sourceSize;
     Mat rgb, gray, mean, variance, descriptors, depth, capMask;
     std::vector<CapMarker> capMarkers;
     Matx33d K, R, initialR;
@@ -77,6 +87,7 @@ std::vector<View> load(const std::string& input,bool headMode=false) {
         v.rgb=cv::imread(path,cv::IMREAD_COLOR|cv::IMREAD_IGNORE_ORIENTATION);
         if (v.rgb.empty() || fx<=0 || fy<=0) throw std::runtime_error("Photo or calibration missing");
         if (v.rgb.cols>1920 || v.rgb.rows>1440) throw std::runtime_error("Photo resolution exceeds capture limit");
+        v.sourcePath=path;v.sourceSize=v.rgb.size();
         if(headMode)v.capMarkers=detectCapMarkersForCapture(v.rgb);
         const int featureWidth=headMode?640:1280;
         if (v.rgb.cols>featureWidth) {
@@ -105,7 +116,66 @@ std::vector<View> load(const std::string& input,bool headMode=false) {
     }
     return views;
 }
-std::vector<Track> features(std::vector<View>& views) {
+// A union of pairwise matches can contain one repeated label or a drifting
+// observation. Do not triangulate that entire union and then ask camera bundle
+// adjustment to explain errors of 50-100 pixels. Find a calibrated-ray consensus
+// first; its metric baseline and cheirality are required independently of SIFT.
+bool supportedFeatureTrack(const std::vector<View>& views,const std::vector<Observation>& observations,Track& result) {
+    if(observations.size()<3)return false;
+    auto triangulate=[&](const std::vector<Observation>& selected,Vec3d& point) {
+        Mat A(int(selected.size())*2,4,CV_64F);int row=0;
+        for(const auto& o:selected) {
+            const auto& v=views[o.view];cv::Matx<double,3,4> ext;
+            for(int r=0;r<3;++r){for(int c=0;c<3;++c)ext(r,c)=v.R(r,c);ext(r,3)=v.t[r];}
+            const auto P=v.K*ext;
+            for(int c=0;c<4;++c){A.at<double>(row,c)=o.pixel.x*P(2,c)-P(0,c);A.at<double>(row+1,c)=o.pixel.y*P(2,c)-P(1,c);}row+=2;
+        }
+        Mat h;cv::SVD::solveZ(A,h);const double w=h.at<double>(3);
+        if(!std::isfinite(w) || std::abs(w)<1e-10)return false;
+        point=Vec3d(h.at<double>(0)/w,h.at<double>(1)/w,h.at<double>(2)/w);
+        return std::isfinite(point[0]) && std::isfinite(point[1]) && std::isfinite(point[2]);
+    };
+    struct Pair {size_t a,b;double angle;};std::vector<Pair> pairs;
+    for(size_t a=0;a<observations.size();++a)for(size_t b=a+1;b<observations.size();++b) {
+        const auto& va=views[observations[a].view];const auto& vb=views[observations[b].view];
+        if(cv::norm(va.center()-vb.center())<.008)continue;
+        auto ray=[&](const View& v,const cv::Point2d& p) {
+            Vec3d d=v.R.t()*Vec3d((p.x-v.K(0,2))/v.K(0,0),(p.y-v.K(1,2))/v.K(1,1),1);
+            return d/cv::norm(d);
+        };
+        double angle=std::acos(std::clamp(ray(va,observations[a].pixel).dot(ray(vb,observations[b].pixel)),-1.,1.));
+        if(angle>=.01)pairs.push_back({a,b,angle});
+    }
+    std::sort(pairs.begin(),pairs.end(),[](const auto& a,const auto& b){return a.angle>b.angle;});
+    std::vector<Observation> best;double bestError=1e9;
+    const size_t hypotheses=std::min(size_t(32),pairs.size());
+    for(size_t i=0;i<hypotheses;++i) {
+        // Sample the ranked range: a single bad pixel must not monopolize all
+        // of the apparently widest-angle pairs.
+        const auto& pair=pairs[hypotheses>1?i*(pairs.size()-1)/(hypotheses-1):0];
+        Vec3d point;if(!triangulate({observations[pair.a],observations[pair.b]},point))continue;
+        std::vector<Observation> inliers;double error=0;
+        for(const auto& o:observations) {
+            const auto& v=views[o.view];const double z=(v.R*point+v.t)[2];
+            if(z<=.05 || z>3)continue;
+            const double e=cv::norm(project(v,point)-o.pixel);
+            if(e<=8){inliers.push_back(o);error+=e*e;}
+        }
+        if(inliers.size()>best.size() || (inliers.size()==best.size() && error<bestError)) {
+            best=std::move(inliers);bestError=error;
+        }
+    }
+    if(best.size()<3 || best.size()*5<observations.size()*3)return false;
+    Vec3d point;if(!triangulate(best,point))return false;
+    best.erase(std::remove_if(best.begin(),best.end(),[&](const auto& o) {
+        const auto& v=views[o.view];const double z=(v.R*point+v.t)[2];
+        return z<=.05 || z>3 || cv::norm(project(v,point)-o.pixel)>8;
+    }),best.end());
+    if(best.size()<3 || best.size()*5<observations.size()*3 || !triangulate(best,point))return false;
+    result={point,std::move(best)};return true;
+}
+
+std::vector<Track> features(std::vector<View>& views,bool robust=true) {
     auto sift=cv::SIFT::create(2000);
     std::vector<int> offsets(1,0);
     for (auto& v:views) {
@@ -152,6 +222,10 @@ std::vector<Track> features(std::vector<View>& views) {
     std::vector<Track> tracks;
     for(auto& group:grouped) {
         auto& obs=group.second;if(obs.size()<3)continue;
+        if(robust) {
+            Track track;if(supportedFeatureTrack(views,obs,track))tracks.push_back(std::move(track));
+            continue;
+        }
         Mat A(int(obs.size())*2,4,CV_64F);int row=0;
         for(auto& o:obs) {
             auto& v=views[o.view];cv::Matx<double,3,4> ext;
@@ -408,7 +482,7 @@ float sampleSurfaceDepth(const Mat& depth,double u,double v) {
 // Semi-global matching propagates measured disparities across low-texture
 // regions while adapting its continuity penalty at image edges. It never adds
 // geometry behind an unobserved view; multi-view checks still follow this step.
-std::vector<float> aggregate(const std::vector<float>& costs,const Mat& gray,int levels) {
+std::vector<float> aggregateReference(const std::vector<float>& costs,const Mat& gray,int levels) {
     int W=gray.cols,H=gray.rows,N=W*H;std::vector<float> sum(costs.size(),0);
     std::vector<float> previous(levels),current(levels);
     for(auto direction:std::array<cv::Point,4>{{{1,0},{-1,0},{0,1},{0,-1}}}) {
@@ -432,6 +506,10 @@ std::vector<float> aggregate(const std::vector<float>& costs,const Mat& gray,int
         }
     }
     return sum;
+}
+
+std::vector<float> aggregate(const std::vector<float>& costs,const Mat& gray,int levels) {
+    return structura::aggregatePhotoCosts(costs,gray.ptr<float>(),gray.cols,gray.rows,levels);
 }
 
 // Intersect a calibrated image ray with the selected world volume before
@@ -482,26 +560,26 @@ Mat stereo(const std::vector<View>& vs,int i,double nearZ,double farZ,const Vec3
                 corr.ptr<float>()[p]=1-std::min(2.f,std::abs(v.mean.ptr<float>()[p]-mean.ptr<float>()[p])*5);
             cv::compare(warped,0,valid,cv::CMP_GE);cv::erode(valid,valid,Mat::ones(7,7,CV_8U));corr.setTo(-1,~valid);correlations.push_back(corr);
         }
-        float* out=costs.data()+d*pixels;
         for(int p=0;p<pixels;++p) {
+            float& out=costs[size_t(p)*levels+d];
             if(admissible[p][0]<=0 || z<admissible[p][0] || z>admissible[p][1]) {
-                out[p]=2;continue;
+                out=2;continue;
             }
             float a=correlations[0].ptr<float>()[p],b=correlations[1].ptr<float>()[p];
-            if(correlations.size()==3){float c=correlations[2].ptr<float>()[p];out[p]=1-(a+b+c-std::min({a,b,c}))*.5f;}else out[p]=1-(a+b)*.5f;
+            if(correlations.size()==3){float c=correlations[2].ptr<float>()[p];out=1-(a+b+c-std::min({a,b,c}))*.5f;}else out=1-(a+b)*.5f;
         }
     }
-    auto smooth=aggregate(costs,v.gray,levels);
+    auto smooth=structura::aggregatePackedPhotoCosts(costs,v.gray.ptr<float>(),v.gray.cols,v.gray.rows,levels);
     for(int p=0;p<pixels;++p) {
         if(admissible[p][0]<=0)continue;
-        int best=0;for(int d=1;d<levels;++d)if(smooth[d*pixels+p]<smooth[best*pixels+p])best=d;
-        float first=smooth[best*pixels+p],second=2;
-        for(int d=0;d<levels;++d)if(std::abs(d-best)>2)second=std::min(second,smooth[d*pixels+p]);
-        if(costs[best*pixels+p]>.3 || second<first+.005f)continue;
+        int best=0;for(int d=1;d<levels;++d)if(smooth[size_t(p)*levels+d]<smooth[size_t(p)*levels+best])best=d;
+        float first=smooth[size_t(p)*levels+best],second=2;
+        for(int d=0;d<levels;++d)if(std::abs(d-best)>2)second=std::min(second,smooth[size_t(p)*levels+d]);
+        if(costs[size_t(p)*levels+best]>.3 || second<first+.005f)continue;
         // Refine the inverse-depth peak rather than quantising the entire
         // surface onto 96 planes. A range endpoint has no two-sided evidence.
         if(best==0 || best==levels-1)continue;
-        double left=smooth[(best-1)*pixels+p],right=smooth[(best+1)*pixels+p];
+        double left=smooth[size_t(p)*levels+best-1],right=smooth[size_t(p)*levels+best+1];
         double curvature=left+right-2*first;
         double shift=curvature>1e-6?std::clamp(.5*(left-right)/curvature,-.5,.5):0;
         double z=1/(1/farZ+(best+shift)/(levels-1)*(1/nearZ-1/farZ));
@@ -969,7 +1047,53 @@ std::vector<uint8_t> planarPatches(const std::vector<uint8_t>& blob,const std::v
 }
 }
 
-void reconstructPhotos(const std::string& input,const std::string& output,float selectionSize,const std::function<void(int,int)>& progress,bool completePlanarSurfaces,bool headMode,bool refinePoses,bool reviewFusion) {
+#ifdef STRUCTURA_OPENMVS_INPUT
+void exportOpenMvsInput(const std::vector<View>& views, const std::vector<Track>& tracks, const Vec3d& center, float size, const std::string& outputPath, bool aim) {
+        StructuraMvsInput::Interface scene;
+        for(size_t i=0;i<views.size();++i) {
+            const auto& view=views[i];
+            StructuraMvsInput::Interface::Platform platform;
+            platform.name="Structura metric RGB";
+            StructuraMvsInput::Interface::Platform::Camera camera;
+            camera.name="ARCore calibrated physical camera";
+            camera.width=view.sourceSize.width;camera.height=view.sourceSize.height;
+            camera.K=view.K;
+            const double sx=double(view.sourceSize.width)/view.rgb.cols,sy=double(view.sourceSize.height)/view.rgb.rows;
+            camera.K(0,0)*=sx;camera.K(1,1)*=sy;
+            camera.K(0,2)=(camera.K(0,2)+.5)*sx-.5;camera.K(1,2)=(camera.K(1,2)+.5)*sy-.5;
+            camera.R=Matx33d::eye();camera.C={0,0,0};
+            platform.cameras.push_back(camera);
+            auto c=view.center();platform.poses.emplace_back(view.R,cv::Point3d(c[0],c[1],c[2]));
+            scene.platforms.push_back(platform);
+            StructuraMvsInput::Interface::Image image;
+            image.name=view.sourcePath;image.platformID=i;image.cameraID=0;image.poseID=0;image.ID=i;
+            scene.images.push_back(image);
+        }
+        size_t targetTracks=0;
+        for(const auto& track:tracks) {
+            if(track.obs.size()<3)continue;
+            StructuraMvsInput::Interface::Vertex vertex;
+            vertex.X={float(track.point[0]),float(track.point[1]),float(track.point[2])};
+            std::set<uint32_t> unique;
+            for(const auto& o:track.obs)if(unique.insert(o.view).second)vertex.views.push_back({uint32_t(o.view),0});
+            if(vertex.views.size()>=3) {
+                if(contains(track.point,center,size*.5))++targetTracks;
+                // OpenMVS uses the full calibrated scene to score view overlap.
+                // Crop the fused surface to the ROI, not the sparse SfM anchors.
+                scene.vertices.push_back(vertex);
+            }
+        }
+        if(targetTracks<40)throw std::runtime_error("OpenMVS input has too few target feature tracks");
+        scene.obb.ptMin={center[0]-size*.5,center[1]-size*.5,center[2]-size*.5};
+        scene.obb.ptMax={center[0]+size*.5,center[1]+size*.5,center[2]+size*.5};
+        if(!StructuraMvsInput::ARCHIVE::SerializeSave(scene,outputPath+"/scene.mvs"))throw std::runtime_error("Cannot write calibrated OpenMVS input");
+        std::ofstream report(outputPath+"/openmvs_input.json");
+        report<<"{\"frames\":"<<views.size()<<",\"tracks\":"<<scene.vertices.size()<<",\"targetTracks\":"<<targetTracks<<",\"sparseCrop\":false,\"surfaceCrop\":true,\"space\":\"ARWorldMeters\",\"selectionMeters\":"<<size<<",\"targetSeed\":\""<<(aim?"captureAim":"photoFeatures")<<"\",\"center\":["<<center[0]<<","<<center[1]<<","<<center[2]<<"],\"clinicalValidated\":false}";
+        if(!report)throw std::runtime_error("Cannot write OpenMVS input report");
+}
+#endif
+
+void reconstructPhotos(const std::string& input,const std::string& output,float selectionSize,const std::function<void(int,int)>& progress,bool completePlanarSurfaces,bool headMode,bool refinePoses,bool reviewFusion,bool prepareTexture) {
     if(!std::isfinite(selectionSize) || selectionSize<.1 || selectionSize>1)throw std::runtime_error("Invalid object selection");
     auto started=std::chrono::steady_clock::now();cv::setNumThreads(2);auto vs=load(input,headMode);
     if(headMode) {
@@ -983,7 +1107,7 @@ void reconstructPhotos(const std::string& input,const std::string& output,float 
     // The aim locates the selection; it does not verify subpixel photo
     // alignment. Refine supported feature tracks against bounded metric AR
     // priors even for a centred target, before attempting dense stereo.
-    auto tracks=features(vs);tracks.insert(tracks.end(),codedTracks.begin(),codedTracks.end());int initialTracks=int(tracks.size());
+    auto tracks=features(vs,!headMode);tracks.insert(tracks.end(),codedTracks.begin(),codedTracks.end());int initialTracks=int(tracks.size());
     std::vector<double> initialTargetDepths;
     for(auto& track:tracks)for(auto& o:track.obs)if(o.view==0 &&
         std::abs(o.pixel.x-vs[0].rgb.cols*.5)<vs[0].rgb.cols*.25 &&
@@ -1171,7 +1295,7 @@ void reconstructPhotos(const std::string& input,const std::string& output,float 
           <<",\"initialCameraPathMeters\":"<<initialPath<<",\"refinedCameraPathMeters\":"<<refinedPath;
     report<<",\"sampling\":\"perViewStratified\",\"sampledViews\":"<<sampledViews<<",\"acceptedPointsByView\":[";
     for(size_t i=0;i<acceptedByView.size();++i){if(i)report<<",";report<<acceptedByView[i];}
-    report<<"],\"schemaVersion\":5,\"stereoPartners\":\"geometricRevisits\",\"subpixelDepth\":true"
+    report<<"],\"schemaVersion\":6,\"featureInitialization\":\""<<(headMode?"legacyCapTracks":"calibratedRayConsensus8px")<<"\",\"stereoPartners\":\"geometricRevisits\",\"subpixelDepth\":true"
           <<",\"stereoImageWidth\":"<<vs[0].gray.cols<<",\"stereoImageHeight\":"<<vs[0].gray.rows
           <<",\"stereoSearchDomain\":\"calibratedRayVolumeIntersection\""
           <<",\"voxelSizeMeters\":"<<res<<",\"fusionSampling\":\""<<(headMode?"supportedBilinear":"measuredPixelFootprint")<<"\",\"surfaceDenoising\":"<<(!headMode?"true":"false")<<",\"largestSupportedViewGapDegrees\":"<<largestGap*180/CV_PI
@@ -1202,6 +1326,11 @@ void reconstructPhotos(const std::string& input,const std::string& output,float 
     std::ofstream cloud(output+"/photo_cloud.stc1",std::ios::binary);write(cloud,uint32_t(0x53544331));write(cloud,uint32_t(colors.size()));write(cloud,uint32_t(1));
     cloud.write(reinterpret_cast<char*>(points.data()),points.size()*4);cloud.write(reinterpret_cast<char*>(colors.data()),colors.size()*4);
     if(!cloud)throw std::runtime_error("Could not save photo cloud");
+#ifdef STRUCTURA_OPENMVS_INPUT
+    if(prepareTexture && !headMode)exportOpenMvsInput(vs,tracks,center,selectionSize,output,aimSeed);
+#else
+    if(prepareTexture)throw std::runtime_error("Photo texture backend is unavailable");
+#endif
     // Explicit developer comparison. Reuse measured depth on the phone; no
     // extra geometry fitting, stereo reruns or changes to the published model.
     if(reviewFusion && !headMode) {
@@ -1229,11 +1358,51 @@ void reconstructPhotos(const std::string& input,const std::string& output,float 
 }
 
 #ifdef __ANDROID__
-extern "C" JNIEXPORT void JNICALL Java_com_scan3d_structura_PhotoReconstructor_reconstructNative(JNIEnv* env,jclass,jstring input,jstring output,jfloat size,jobject callback,jboolean planar,jboolean head,jboolean refinePoses,jboolean reviewFusion) {
+extern "C" JNIEXPORT jdoubleArray JNICALL Java_com_scan3d_structura_PhotoReconstructor_stereoAggregationRuntimeInfo(JNIEnv* env,jclass) {
+    try {
+        Mat gray(480,640,CV_32F);
+        std::vector<float> costs(size_t(640)*480*96);
+        uint32_t state=7901;
+        auto random=[&] {state=1664525u*state+1013904223u;return float(state>>8)*(2.f/16777216.f);};
+        for(int p=0;p<640*480;++p)gray.ptr<float>()[p]=random();
+        for(auto& cost:costs)cost=random();
+        auto start=std::chrono::steady_clock::now();
+        auto reference=aggregateReference(costs,gray,96);
+        auto middle=std::chrono::steady_clock::now();
+        auto packed=aggregate(costs,gray,96);
+        auto end=std::chrono::steady_clock::now();
+        if(reference!=packed)throw std::runtime_error("SGM aggregation changed depth costs");
+        jdouble seconds[2]={std::chrono::duration<double>(middle-start).count(),std::chrono::duration<double>(end-middle).count()};
+        jdoubleArray result=env->NewDoubleArray(2);
+        if(result)env->SetDoubleArrayRegion(result,0,2,seconds);
+        return result;
+    }catch(const std::exception& e){env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());return nullptr;}
+}
+extern "C" JNIEXPORT void JNICALL Java_com_scan3d_structura_PhotoReconstructor_prepareOpenMvsNative(JNIEnv* env,jclass,jstring input,jstring output,jfloat size) {
+    const char* in=env->GetStringUTFChars(input,nullptr);if(!in)return;
+    std::string inputPath(in);env->ReleaseStringUTFChars(input,in);
+    const char* out=env->GetStringUTFChars(output,nullptr);if(!out)return;
+    std::string outputPath(out);env->ReleaseStringUTFChars(output,out);
+    try {
+#ifdef STRUCTURA_OPENMVS_INPUT
+        if(!std::isfinite(size) || size<.1 || size>1)throw std::runtime_error("Invalid object selection");
+        auto views=load(inputPath,false);auto tracks=features(views);
+        Vec3d center;bool aim=estimateAimTarget(views,size,center);
+        if(tracks.size()>=40)refine(views,tracks);
+        int seed=-1,count=0;double seedDepth=0;
+        if(!aim)estimateFeatureTarget(views,tracks,center,seed,seedDepth,count);
+        else {Vec3d revised;if(estimateAimTarget(views,size,revised))center=revised;}
+        exportOpenMvsInput(views,tracks,center,size,outputPath,aim);
+#else
+        throw std::runtime_error("Build the OpenMVS Android dependencies before enabling this prototype");
+#endif
+    } catch(const std::exception& e) {if(!env->ExceptionCheck())env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());}
+}
+extern "C" JNIEXPORT void JNICALL Java_com_scan3d_structura_PhotoReconstructor_reconstructNative(JNIEnv* env,jclass,jstring input,jstring output,jfloat size,jobject callback,jboolean planar,jboolean head,jboolean refinePoses,jboolean reviewFusion,jboolean prepareTexture) {
     const char* in=env->GetStringUTFChars(input,nullptr);const char* out=env->GetStringUTFChars(output,nullptr);
     std::string inputPath(in),outputPath(out);env->ReleaseStringUTFChars(input,in);env->ReleaseStringUTFChars(output,out);
     jmethodID method=callback?env->GetMethodID(env->GetObjectClass(callback),"onProgress","(II)V"):nullptr;
-    try {reconstructPhotos(inputPath,outputPath,size,[&](int n,int total){if(method)env->CallVoidMethod(callback,method,n,total);},planar,head,refinePoses,reviewFusion);}
+    try {reconstructPhotos(inputPath,outputPath,size,[&](int n,int total){if(method)env->CallVoidMethod(callback,method,n,total);},planar,head,refinePoses,reviewFusion,prepareTexture);}
     catch(const std::exception& e){if(!env->ExceptionCheck())env->ThrowNew(env->FindClass("java/lang/IllegalStateException"),e.what());}
 }
 #endif

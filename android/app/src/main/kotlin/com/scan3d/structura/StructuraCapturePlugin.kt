@@ -32,6 +32,48 @@ class StructuraCapturePlugin(private val activity: Activity) :
 
   override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
     when (call.method) {
+      "openMvsAvailable" -> {
+        val available = try { OpenMvsReconstructor.backendVersion().startsWith("OpenMVS-") }
+          catch (_: LinkageError) { false }
+        result.success(available)
+      }
+      "reconstructOpenMvs", "loadOpenMvs" -> {
+        if (!processing.compareAndSet(false,true)) { result.error("capture_busy","A reconstruction is already running",null);return }
+        val job=if(call.method=="reconstructOpenMvs")ReconstructionWorker.begin(activity) else null
+        Thread {
+          try {
+            val dir=packageDirectory(call.argument<String>("id"))
+            require(SavedCaptureStorage.kind(dir)=="object") { "این نمونهٔ آزمایشی فعلاً برای جسم ثابت است." }
+            val size=call.argument<Number>("objectSizeMeters")?.toFloat() ?: .3f
+            val output=if(call.method=="loadOpenMvs") {
+              dir.listFiles().orEmpty().filter { it.isDirectory && it.name.matches(Regex("openmvs-[0-9]+")) &&
+                File(it,"photo_mesh.stm1").isFile && File(it,"photo_cloud.stc1").isFile &&
+                File(it,"photo_report.json").isFile && File(it,"openmvs_input.json").isFile }
+                .maxByOrNull { it.name.substringAfter("openmvs-").toLong() }
+                ?: error("هنوز هندسه‌ای برای نمایش این اسکن ذخیره نشده است.")
+            } else job!!.run(dir,size,openMvs=true,mobileSurface=call.argument<Boolean>("mobileSurface")==true,
+                openMvsResolution=call.argument<Number>("maxResolution")?.toInt() ?: 960,
+                planar=call.argument<Boolean>("planarSurfaces")==true,onPhase={ phase ->
+              activity.runOnUiThread { CaptureSessionBridge.eventSink?.success(mapOf("type" to "processing","status" to "openmvs:$phase")) }
+            })
+            val report=JSONObject(PhotoReconstructor.report(output)!!)
+            report.put("textureAvailable",File(output,"photo_uv.suv1").isFile && File(output,"textured.glb").isFile &&
+                report.optBoolean("textureAvailable",true))
+            val inputReport=JSONObject(File(output,"openmvs_input.json").readText())
+            val selection=inputReport.optDouble("selectionMeters",size.toDouble())
+            report.put("selectionMeters",selection)
+            val response=mapOf(
+              "id" to dir.name,"name" to SavedCaptureStorage.name(dir),"scanKind" to "object",
+              "quality" to "depthFromMotion","gravityAligned" to true,"objectSizeMeters" to selection,
+              "mesh" to File(output,"photo_mesh.stm1").readBytes(),
+              "pointCloud" to File(output,"photo_cloud.stc1").readBytes(),
+              "reconstructionReport" to report.toString(),"directory" to output.absolutePath)
+            activity.runOnUiThread { result.success(response) }
+          } catch(e:Exception) { activity.runOnUiThread { result.error(if(e is ReconstructionCancelledException) "reconstruction_cancelled" else "openmvs_failed",e.message,null) } }
+          catch(e:LinkageError) { activity.runOnUiThread { result.error("openmvs_unavailable","OpenMVS library is not included in this build",null) } }
+          finally { job?.close();processing.set(false) }
+        }.start()
+      }
       "querySupport" -> result.success(querySupport())
       "queryTorchSupport" -> {
         val view=CaptureSessionBridge.view
@@ -75,14 +117,19 @@ class StructuraCapturePlugin(private val activity: Activity) :
       }
       "reconstructSavedCapture" -> {
         if (!processing.compareAndSet(false, true)) { result.error("capture_busy", "A reconstruction is already running", null); return }
+        val job=ReconstructionWorker.begin(activity)
         Thread {
           try {
             val dir = packageDirectory(call.argument<String>("id"))
             val size = call.argument<Number>("objectSizeMeters")?.toFloat() ?: .15f
-            val output = File(dir, "reconstruction_${System.currentTimeMillis()}")
             val kind = SavedCaptureStorage.kind(dir)
             val planar = kind != "head" && (call.argument<Boolean>("planarSurfaces") ?: false)
-            val (mesh, cloud) = PhotoReconstructor.reconstruct(dir, size, photoProgress(), output, planar, kind == "head", context = activity)
+            val output=job.run(dir,size,planar=planar,head=kind=="head",onProgress={ completed,total ->
+                photoProgress().onProgress(completed,total)
+            })
+            val mesh=File(output,"photo_mesh.stm1").readBytes()
+            val cloud=File(output,"photo_cloud.stc1").readBytes()
+            job.ensureActive()
             File(dir, "latest_reconstruction.json").writeText(JSONObject().put("directory", output.name).toString())
             val scan = mapOf("id" to UUID.randomUUID().toString(), "quality" to "depthFromMotion",
               "name" to SavedCaptureStorage.name(dir),
@@ -91,8 +138,8 @@ class StructuraCapturePlugin(private val activity: Activity) :
               "gravityAligned" to true, "objectSizeMeters" to size, "mesh" to mesh, "pointCloud" to cloud,
               "reconstructionReport" to PhotoReconstructor.report(output))
             activity.runOnUiThread { result.success(scan) }
-          } catch (e: Exception) { activity.runOnUiThread { result.error("reconstruction_failed", e.message, null) } }
-          finally { processing.set(false) }
+          } catch (e: Exception) { activity.runOnUiThread { result.error(if(e is ReconstructionCancelledException) "reconstruction_cancelled" else "reconstruction_failed", e.message, null) } }
+          finally { job.close();processing.set(false) }
         }.start()
       }
       "loadSavedCapture" -> {
@@ -110,6 +157,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
               "headProfile" to HeadScanMetadata.read(dir),
               "objectSizeMeters" to report?.optDouble("selectionMeters", .15),
               "mesh" to mesh.readBytes(), "pointCloud" to cloud.takeIf { it.isFile }?.readBytes(),
+              "textureDirectory" to model.absolutePath.takeIf { File(model,"photo_uv.suv1").isFile },
               "reconstructionReport" to PhotoReconstructor.report(model))
             activity.runOnUiThread { result.success(scan) }
           } catch(e: Exception) { activity.runOnUiThread { result.error("capture_missing",e.message,null) } }
@@ -155,15 +203,16 @@ class StructuraCapturePlugin(private val activity: Activity) :
       }
       "finish" -> {
         if (!processing.compareAndSet(false, true)) { result.error("capture_busy", "A reconstruction is already running", null); return }
+        val job=ReconstructionWorker.begin(activity)
         Thread {
           try {
-            val resultData = CaptureSessionBridge.finish()
+            val resultData = CaptureSessionBridge.finish(job)
             activity.runOnUiThread { result.success(resultData) }
           } catch (e: Exception) {
             activity.runOnUiThread {
-              result.error("capture_failed", e.message ?: "Capture failed", mapOf("captureStopped" to true))
+              result.error(if(e is ReconstructionCancelledException) "reconstruction_cancelled" else "capture_failed", e.message ?: "Capture failed", mapOf("captureStopped" to true))
             }
-          } finally { processing.set(false) }
+          } finally { job.close();processing.set(false) }
         }.start()
       }
       "prepareFinish" -> {
@@ -186,6 +235,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
         CaptureSessionBridge.cancel()
         result.success(null)
       }
+      "cancelReconstruction" -> result.success(ReconstructionWorker.cancel())
       else -> result.notImplemented()
     }
   }
@@ -239,7 +289,7 @@ class StructuraCapturePlugin(private val activity: Activity) :
     val pointer=File(dir,"latest_reconstruction.json")
     if(!pointer.isFile)return dir
     val name=JSONObject(pointer.readText()).getString("directory")
-    require(name.matches(Regex("(reconstruction_|phone-replay-)[0-9]+"))) { "Invalid reconstruction identifier" }
+    require(name.matches(Regex("(reconstruction_|phone-replay-|openmvs-)[0-9]+"))) { "Invalid reconstruction identifier" }
     val model=File(dir,name).canonicalFile
     require(model.parentFile==dir.canonicalFile && model.isDirectory) { "Saved reconstruction not found" }
     return model

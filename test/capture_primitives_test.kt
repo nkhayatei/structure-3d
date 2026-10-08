@@ -4,6 +4,38 @@ import kotlin.math.abs
 import kotlin.system.measureTimeMillis
 
 fun main() {
+    val camera0=floatArrayOf(1f,0f,0f,0f,0f,1f,0f,0f,0f,0f,1f,0f,0f,0f,0f,1f)
+    val camera1=camera0.copyOf().apply { this[12]=.03f }
+    val calibration=floatArrayOf(440f,440f,320f,180f)
+    val rgbPoint=PhotoSurfaceGeometry.triangulate(camera0,camera1,calibration,calibration,320f,180f,276f,180f)!!
+    check(abs(rgbPoint.depth-.3f)<.0001f && rgbPoint.reprojection<.001f)
+    check(abs(rgbPoint.world[2]+.3f)<.0001f)
+    check(PhotoSurfaceGeometry.tracked(rgbPoint.world,camera1,calibration,276f,180f)!=null)
+    check(PhotoSurfaceGeometry.tracked(rgbPoint.world,camera1,calibration,280f,180f)==null)
+    check(PhotoSurfaceGeometry.tracked(floatArrayOf(0f,0f,.3f),camera1,calibration,276f,180f)==null)
+    val yaw=.1f;val cosYaw=kotlin.math.cos(yaw);val sinYaw=kotlin.math.sin(yaw)
+    val rotated=camera1.copyOf().apply { this[0]=cosYaw;this[2]=-sinYaw;this[8]=sinYaw;this[10]=cosYaw }
+    val changedCalibration=calibration.copyOf().apply { this[0]=460f }
+    val rotatedDepth=sinYaw*.03f+cosYaw*.3f
+    val rotatedX=320f+460f*(-cosYaw*.03f+sinYaw*.3f)/rotatedDepth
+    val rotatedPoint=PhotoSurfaceGeometry.triangulate(camera0,rotated,calibration,changedCalibration,320f,180f,rotatedX,180f)!!
+    check(abs(rotatedPoint.world[2]+.3f)<.0001f) // Translation with camera yaw and changing calibrated focal length.
+    // Pure rotation/identical views cannot establish metric distance; mismatches
+    // on opposite scan lines and points behind the camera must be rejected.
+    check(PhotoSurfaceGeometry.triangulate(camera0,camera0,calibration,calibration,320f,180f,320f,180f)==null)
+    check(PhotoSurfaceGeometry.triangulate(camera0,camera1,calibration,calibration,320f,180f,364f,180f)==null)
+    check(PhotoSurfaceGeometry.triangulate(camera0,camera1,calibration,calibration,320f,180f,276f,220f)==null)
+    val tiny=camera0.copyOf().apply { this[12]=.001f }
+    check(PhotoSurfaceGeometry.triangulate(camera0,tiny,calibration,calibration,320f,180f,319f,180f)==null)
+    // A 30 cm box viewed from opposite corners remains the same selected target.
+    check(GuidanceSurfaceBounds.compatible(floatArrayOf(0f,0f,0f),floatArrayOf(.3f,.3f,.3f),.3f))
+    check(GuidanceSurfaceBounds.compatible(floatArrayOf(0f,0f,0f),floatArrayOf(.1f,.1f,.1f),.1f))
+    check(!GuidanceSurfaceBounds.compatible(floatArrayOf(0f,0f,0f),floatArrayOf(1f,0f,0f),.3f))
+    check(GuidanceSurfaceBounds.compatible(floatArrayOf(0f,0f,0f),floatArrayOf(10f,0f,0f),null))
+    check(!GuidanceSurfaceBounds.compatible(floatArrayOf(0f,0f,0f),floatArrayOf(Float.NaN,0f,0f),.3f))
+    // Known foreground selection rejects a distant background depth, while
+    // opposite corners of the same selected object still remain compatible.
+    check(!GuidanceSurfaceBounds.compatible(floatArrayOf(0f,0f,-.3f),floatArrayOf(0f,0f,-2.7f),.3f))
     check(SurfaceDepthConsensus.supported(.5f,listOf(.5f,.501f,.498f,1f,1.1f)))
     check(!SurfaceDepthConsensus.supported(.5f,listOf(.5f,.501f,1f,1.1f,1.2f)))
     check(!SurfaceDepthConsensus.supported(.5f,listOf(.5f,1f,1.001f,1.002f,1.003f)))
@@ -21,7 +53,8 @@ fun main() {
     check(guide.event(990,true)["distanceState"]=="tooFar")
     check(guide.event(1700,true)["distanceMeters"]==null)
     check(guide.event(990,false)["distanceState"]=="trackingLost")
-    check(guide.event(990,true,false)["distanceState"]=="targetLost")
+    check(guide.event(990,true,false)["distanceState"]=="surfaceUncertain")
+    check(guide.event(990,true,false)["distanceMeters"]==null && guide.reference!=null)
     guide.invalidate();check(guide.current(990)==null && guide.reference!=null)
     guide.reset();check(guide.reference==null)
     guide.observe(.5f,2000,"arcoreComputedDepthSurface")
@@ -29,6 +62,24 @@ fun main() {
     check(guide.event(2000,true)["distanceSource"]=="arcoreComputedDepthSurface")
     guide.invalidate();check(guide.event(2001,true)["distanceSource"]==null)
     guide.reset();check(guide.referenceSource==null)
+
+    // Short dropouts preserve the last reading, never create a stable reference,
+    // and cannot leave a stale green reading indefinitely.
+    guide.observe(.4f,3000);guide.observe(.4f,3600);check(guide.stable)
+    guide.missing();check(!guide.stable && abs(guide.current(3800)!!-.4f)<.00001f)
+    check(guide.current(4301)==null)
+    guide.reset()
+    for(i in 0..10)guide.observe(.3f+i*.006f,5000+i*100L)
+    check(!guide.stable && guide.current(6000)!!>.34f) // Moving distance is displayed immediately.
+    guide.observe(.36f,6600);check(guide.stable)
+    guide.observe(2f,6700,"arcoreComputedDepthSurface")
+    check(!guide.stable && abs(guide.current(6700)!!-2f)<.00001f) // No blending different surfaces.
+    check(GuidanceDepthTiming.computedCurrent(1_000_000_000,900_000_000))
+    check(!GuidanceDepthTiming.computedCurrent(1_000_000_000,700_000_000))
+    check(GuidanceDepthTiming.computedCurrent(1_000_000_000,1_001_000_000))
+    check(GuidanceDepthTiming.computedCurrent(1_000_000_000,1_005_000_000))
+    check(!GuidanceDepthTiming.computedCurrent(1_000_000_000,1_005_000_001))
+    check(!GuidanceDepthTiming.computedCurrent(0,0))
 
     val depth=java.nio.ByteBuffer.allocate(9*20)
     val conf=java.nio.ByteBuffer.allocate(9*12)
@@ -38,6 +89,38 @@ fun main() {
     }
     val sample=TargetDepthSampler.sample(depth,conf,9,9,20,2,12,1,100f,100f,4f,4f,.5f,.5f)!!
     check(abs(sample.meters-.3f)<.0001f && sample.z<0)
+    val computed=TargetDepthSampler.computed(depth,9,9,20,2,100f,100f,4f,4f,.5f,.5f)!!
+    check(abs(computed.meters-.3f)<.0001f)
+    val measured=TargetDepthSampler.measuredSupport(depth,conf,9,9,20,2,12,1,.5f,.5f)
+    check(TargetDepthSampler.computedSupported(computed,measured))
+    check(!TargetDepthSampler.computedSupported(computed,emptyList()))
+    check(!TargetDepthSampler.computedSupported(computed,listOf(.3f,.301f)))
+    check(!TargetDepthSampler.computedSupported(computed,listOf(1.18f,1.19f,1.2f)))
+    check(!TargetDepthSampler.computedSupported(computed.copy(z=-2.7f),measured))
+    val zeroConfidence=java.nio.ByteBuffer.allocate(9*12)
+    check(TargetDepthSampler.measuredSupport(depth,zeroConfidence,9,9,20,2,12,1,.5f,.5f).isEmpty())
+    // A missing raw center may still have supported neighbours on the same surface.
+    conf.put(4*12+4,0)
+    check(TargetDepthSampler.computedSupported(computed,
+        TargetDepthSampler.measuredSupport(depth,conf,9,9,20,2,12,1,.5f,.5f)))
+    conf.put(4*12+4,200.toByte())
+    // A hole or a different surface at the actual reticle must not silently
+    // become the surrounding background, even with many confident neighbours.
+    conf.put(4*12+4,0)
+    check(TargetDepthSampler.sample(depth,conf,9,9,20,2,12,1,100f,100f,4f,4f,.5f,.5f)==null)
+    conf.put(4*12+4,200.toByte())
+    depth.put(4*20+4*2,232.toByte());depth.put(4*20+4*2+1,3)
+    check(TargetDepthSampler.computed(depth,9,9,20,2,100f,100f,4f,4f,.5f,.5f)==null)
+    depth.put(4*20+4*2,0);depth.put(4*20+4*2+1,0)
+    check(TargetDepthSampler.computed(depth,9,9,20,2,100f,100f,4f,4f,.5f,.5f)==null)
+    depth.put(4*20+4*2,44);depth.put(4*20+4*2+1,1)
+    val stridedDepth=java.nio.ByteBuffer.allocate(9*48)
+    for(y in 0..8)for(x in 0..8) {
+        stridedDepth.put(y*48+x*4,244.toByte());stridedDepth.put(y*48+x*4+1,1) // 500 mm
+    }
+    val oblique=TargetDepthSampler.computed(stridedDepth,9,9,48,4,8f,8f,0f,0f,.5f,.5f)!!
+    check(abs(oblique.meters-kotlin.math.sqrt(.375f))<.00001f)
+    check(oblique.y<0 && oblique.z==-.5f && stridedDepth.position()==0)
     for(y in 3..5)for(x in 3..5)conf.put(y*12+x,0)
     check(TargetDepthSampler.sample(depth,conf,9,9,20,2,12,1,100f,100f,4f,4f,.5f,.5f)==null)
     conf.clear();for(i in 0 until conf.limit())conf.put(i,0)
@@ -47,6 +130,10 @@ fun main() {
         if(x<4){depth.put(y*20+x*2,232.toByte());depth.put(y*20+x*2+1,3)} // background 1 m
     }
     check(TargetDepthSampler.sample(depth,conf,9,9,20,2,12,1,100f,100f,4f,4f,.5f,.5f)==null)
+    // A known target can preserve the supported 30 cm foreground at its edge;
+    // it still must never average it with the 1 m background.
+    val foreground=TargetDepthSampler.computedSelected(depth,9,9,20,2,100f,100f,4f,4f,.5f,.5f)!!
+    check(abs(foreground.meters-.3f)<.0001f)
     val orbit=PhotoKeyframeSelector()
     val center=floatArrayOf(0f,0f,0f)
     check(orbit.orbitProgress(center)==null)
@@ -120,6 +207,54 @@ fun main() {
     check(PhotoOrientation.legacyDegrees(0.0, 0.0, 1.0, 0.0) == 180)
     check(PhotoOrientation.legacyDegrees(rootHalf, 0.0, 0.0, rootHalf) == 0)
     val selection = PhotoKeyframeSelector()
+    val photoWidth=320;val photoHeight=240;val photoStride=photoWidth*2+17
+    fun luminance(value:(Int,Int)->Int):YuvPlaneSnapshot {
+        val bytes=ByteArray(photoStride*photoHeight)
+        for(y in 0 until photoHeight)for(x in 0 until photoWidth)bytes[y*photoStride+x*2]=value(x,y).toByte()
+        return YuvPlaneSnapshot(bytes,photoStride,2)
+    }
+    val sharp=PhotoFrameQuality.analyze(photoWidth,photoHeight,luminance {x,y -> 25+(x*13+y*17+x*y%37)%200})
+    val darkPhoto=PhotoFrameQuality.analyze(photoWidth,photoHeight,luminance {_,_ -> 0})
+    val brightPhoto=PhotoFrameQuality.analyze(photoWidth,photoHeight,luminance {_,_ -> 255})
+    val smooth=PhotoFrameQuality.analyze(photoWidth,photoHeight,luminance {_,_ -> 120})
+    check(sharp.rejection==null && darkPhoto.rejection=="underexposed" && brightPhoto.rejection=="overexposed")
+    check(smooth.rejection==null && smooth.contrast==0.0)
+    val streaming=PhotoKeyframeSelector()
+    val ring=(0 until 32).map {i ->
+        val a=i*2*Math.PI/32
+        floatArrayOf((.3*kotlin.math.sin(a)).toFloat(),0f,(.3*kotlin.math.cos(a)).toFloat(),
+            (-kotlin.math.sin(a)).toFloat(),0f,(-kotlin.math.cos(a)).toFloat())
+    }
+    for(view in ring)streaming.commit(streaming.propose(view,sharp),view,sharp)
+    repeat(20) {for(view in ring)check(streaming.propose(view,sharp)==-1)}
+    check(streaming.size==32 && streaming.orbitProgress(floatArrayOf(0f,0f,0f))!!.first==12)
+    check(streaming.propose(ring[0],darkPhoto)==-1 && streaming.propose(ring[0],brightPhoto)==-1)
+    // Different image evidence at the same camera must survive (e.g. a newly
+    // visible head marker). Do not infer repetition from the pose alone.
+    val changed=PhotoFrameQuality.analyze(photoWidth,photoHeight,luminance {x,y -> 25+(x*7+y*31+x*y%53)%200})
+    check(streaming.propose(ring[0],changed)==32)
+    val edgeChanged=PhotoFrameQuality.analyze(photoWidth,photoHeight,luminance {x,y ->
+        if(x<photoWidth/10)220 else 25+(x*13+y*17+x*y%37)%200
+    })
+    check(!sharp.sameAppearance(edgeChanged) && streaming.propose(ring[0],edgeChanged)==32)
+    val whiteWithEdgeMarker=PhotoFrameQuality.analyze(photoWidth,photoHeight,luminance {x,y ->
+        if(x<photoWidth/10 && y<photoHeight/3)0 else 255
+    })
+    check(whiteWithEdgeMarker.rejection==null)
+    check(streaming.propose(ring[0],sharp,preserveEvidence=true)==32)
+    // A softer unique side still contributes coverage; low texture is not blur.
+    val unique=floatArrayOf(0f,.2f,.3f,0f,0f,-1f)
+    check(streaming.propose(unique,sharp.copy(rejection="severeBlur"))==32)
+    check(streaming.propose(unique,smooth)==32)
+    val nearbySoft=ring[0].copyOf().apply { this[0]+=.015f }
+    check(streaming.propose(nearbySoft,sharp.copy(sharpness=sharp.sharpness*.3,rejection="severeBlur"))==-1)
+    check(streaming.propose(nearbySoft,changed.copy(rejection="severeBlur"))==32)
+    val replace=PhotoKeyframeSelector()
+    for(view in ring.take(9))replace.commit(replace.propose(view,sharp),view,sharp)
+    check(replace.propose(ring[8],sharp.copy(sharpness=sharp.sharpness*2))==8)
+    replace.commit(8,ring[8],sharp.copy(sharpness=sharp.sharpness*2))
+    check(replace.size==9 && replace.propose(ring[8],sharp)==-1)
+    check(replace.propose(ring[0],sharp.copy(sharpness=sharp.sharpness*2))==9)
     val frontViews = (0 until 160).map { floatArrayOf(it*.002f,0f,0f,0f,0f,-1f) }
     for(view in frontViews)selection.commit(selection.propose(view),view)
     check(selection.size==160)

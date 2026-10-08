@@ -9,7 +9,10 @@ object ReconstructionPower {
         val manager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val lock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "structura:reconstruction")
         lock.setReferenceCounted(false)
-        lock.acquire(20 * 60 * 1000L)
+        // Job completion releases it in finally; cancellation terminates the
+        // isolated process, which also releases its locks. A long job must not
+        // silently lose CPU wakefulness after the former 20-minute timeout.
+        lock.acquire()
         try { return block() }
         finally { if (lock.isHeld) lock.release() }
     }

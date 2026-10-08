@@ -21,7 +21,8 @@ void main() {
       );
 
   String headerOf(Uint8List ply) {
-    final end = utf8.decode(ply.sublist(0, 800), allowMalformed: true);
+    final end = utf8.decode(ply.sublist(0, ply.length < 800 ? ply.length : 800),
+        allowMalformed: true);
     return end.substring(0, end.indexOf('end_header') + 'end_header'.length);
   }
 
@@ -30,8 +31,19 @@ void main() {
     final h = headerOf(ply);
     expect(h.contains('format binary_little_endian 1.0'), true);
     expect(h.contains('element vertex 2'), true);
-    for (final p in ['f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity',
-      'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3']) {
+    for (final p in [
+      'f_dc_0',
+      'f_dc_1',
+      'f_dc_2',
+      'opacity',
+      'scale_0',
+      'scale_1',
+      'scale_2',
+      'rot_0',
+      'rot_1',
+      'rot_2',
+      'rot_3'
+    ]) {
       expect(h.contains('property float $p'), true, reason: 'missing $p');
     }
   });
@@ -46,16 +58,22 @@ void main() {
 
   test('is honestly labelled as an untrained seed', () {
     final h = headerOf(SplatExporter.encodeSeedPly(scanWithCloud()));
-    expect(h.toLowerCase().contains('untrained') || h.toLowerCase().contains('seed'), true);
+    expect(
+        h.toLowerCase().contains('untrained') ||
+            h.toLowerCase().contains('seed'),
+        true);
   });
 
   test('falls back to mesh verts when there is no cloud', () {
     final scan = Scan(
-      id: 'm', createdAt: DateTime(2026), quality: CaptureQuality.lidar,
+      id: 'm',
+      createdAt: DateTime(2026),
+      quality: CaptureQuality.lidar,
       mesh: MeshData(
         positions: Float32List.fromList([0, 0, 0, 1, 1, 1, 2, 0, 2]),
         indices: Uint32List.fromList([0, 1, 2]),
-        colors: Uint8List.fromList([10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]),
+        colors: Uint8List.fromList(
+            [10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]),
       ),
     );
     final ply = SplatExporter.encodeSeedPly(scan);

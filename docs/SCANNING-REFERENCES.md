@@ -84,3 +84,23 @@ tracking and environment capture have different reference geometry. A stretchy
 cap's marker IDs may aid correspondence; its printed spacing is not a rigid
 metric reference. The actual cap/head path still needs a physical capture and
 independent dimensional validation; a visually smooth result is insufficient.
+
+### Face-rendering comparison, verified 2026-10-06
+
+The current [developer App Store description](https://apps.apple.com/gb/app/qlone-3d-scanner/id1229460906)
+documents 4K Photo mode, texture editing and face-scanning improvements in Photo
+mode. [Qlone Dental Pro](https://www.qlone.pro/dental) is separately marketed
+for face scans and dental CAD. These sources do not identify the proprietary
+reconstruction code, renderer engine or a specific sensor used for the user's
+face screenshot. A screenshot of skin detail does not independently establish
+untextured surface accuracy or full-head coverage.
+
+Structura's reviewed native reconstruction uses OpenCV feature matching, stereo
+and depth fusion. `lib/ui/mesh_view.dart` uses a software surface renderer, and
+`lib/ui/surface_rasterizer.dart` interpolates vertex colours. The glTF exporter
+has COLOR_0 but no photographic TEXCOORD_0/baseColorTexture path. An AI coding
+assistant does not itself supply a trained 3D reconstruction model at runtime.
+A photographic UV atlas and compatible GPU viewer/export are separate missing
+work, alongside improving measured coverage and camera/depth consistency. GPU
+rendering alone cannot repair absent geometry. No texture or reconstruction
+quality improvement is claimed by today's capture-guidance changes.

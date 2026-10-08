@@ -1,0 +1,5 @@
+{
+  "openmvs": {"url": "https://github.com/cdcseacave/openMVS.git", "ref": "v2.3.0", "commit": "ce03889e2055a3d6cbcae9dd5a93b5eeea94b909"},
+  "vcglib": {"url": "https://github.com/cnr-isti-vclab/vcglib.git", "commit": "5cae2abc2f9056785b0537dcbe156c40da2aea20"},
+  "vcpkg": {"url": "https://github.com/microsoft/vcpkg.git", "commit": "434307da09bc05b2c86996dccc8b2351fc0d5d37"}
+}

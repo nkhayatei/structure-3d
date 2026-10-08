@@ -1,56 +1,100 @@
 package com.scan3d.structura
 
-import com.google.ar.core.DepthPoint
+import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.TrackingState
 import kotlin.math.abs
-import kotlin.math.sqrt
 
-/** ARCore computed-depth surface estimate, independently labelled from raw confidence depth. */
+/** Current-frame crosshair depth. Shared by capture and the interactive camera test. */
 internal class DepthSurfaceProbe {
-    data class Sample(val meters: Float, val world: FloatArray)
-    private var depthTimestamp=-1L
-    private var freshAt=-1L
-    private var steadySince=-1L
-    private var previous=0f
-    private var observations=0
+    data class Sample(val meters: Float, val world: FloatArray, val source: String)
+    private var lastFrameTimestamp=-1L
+    private var lastRawTimestamp=-1L
     var status="waiting"
         private set
+    var reprojectedSamples=0
+        private set
 
-    fun reset() { depthTimestamp=-1;freshAt=-1;steadySince=-1;observations=0 }
+    fun reset() { lastFrameTimestamp=-1;lastRawTimestamp=-1;reprojectedSamples=0;status="waiting" }
 
-    fun sample(frame: Frame, width: Int, height: Int, now: Long): Sample? {
-        if(width<2 || height<2 || frame.camera.trackingState!=TrackingState.TRACKING) {
+    fun sample(frame: Frame, width: Int, height: Int, now: Long,
+               acceptTarget: ((FloatArray)->Boolean)? = null): Sample? {
+        if(width<2 || height<2 || now<0 || frame.camera.trackingState!=TrackingState.TRACKING) {
             reset();status="trackingLost";return null
         }
+        if(frame.timestamp<=0 || frame.timestamp==lastFrameTimestamp) {
+            status="noNewCameraFrame";return null
+        }
+        lastFrameTimestamp=frame.timestamp
+        val k=frame.camera.textureIntrinsics;val dims=k.imageDimensions
+        val offsets=if(acceptTarget==null)floatArrayOf(0f,0f) else
+            floatArrayOf(0f,0f, -.02f,0f, .02f,0f, 0f,-.02f, 0f,.02f,
+                -.02f,-.02f, .02f,-.02f, -.02f,.02f, .02f,.02f)
+        val uv=FloatArray(offsets.size)
+        val view=FloatArray(offsets.size) { .5f+offsets[it] }
+        frame.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED,view,
+            Coordinates2d.TEXTURE_NORMALIZED,uv)
+        val raw=arrayOfNulls<TargetDepthSampler.Sample>(uv.size/2)
+        val computed=arrayOfNulls<TargetDepthSampler.Sample>(uv.size/2)
+        val support=Array(uv.size/2) { emptyList<Float>() }
+        val pose=frame.camera.pose
+        fun permitted(sample: TargetDepthSampler.Sample?): TargetDepthSampler.Sample? = sample?.takeIf {
+            acceptTarget==null || acceptTarget(pose.transformPoint(floatArrayOf(it.x,it.y,it.z)))
+        }
+        var reprojected=false
         try {
-            val timestamp=frame.acquireDepthImage16Bits().use { it.timestamp }
-            if(timestamp!=depthTimestamp) { depthTimestamp=timestamp;freshAt=now }
-            if(timestamp<=0 || freshAt<0 || now-freshAt>700)return reject("staleDepth")
-            val x=width*.5f;val y=height*.5f
-            val delta=maxOf(4f,minOf(width,height)*.01f)
-            fun hit(px: Float,py: Float): Sample? {
-                // Never substitute a table plane, feature point or InstantPlacement
-                // approximate-distance result for the surface under the crosshair.
-                val result=frame.hitTest(px,py).firstOrNull {
-                    it.trackable is DepthPoint && it.trackable.trackingState==TrackingState.TRACKING
-                } ?: return null
-                val world=result.hitPose.translation
-                val local=frame.camera.pose.inverse().transformPoint(world)
-                val meters=sqrt(local.sumOf { (it*it).toDouble() }).toFloat()
-                return if(meters.isFinite() && meters in .08f..5f)Sample(meters,world) else null
+            frame.acquireRawDepthImage16Bits().use { depth ->
+                reprojected=depth.timestamp==lastRawTimestamp
+                lastRawTimestamp=depth.timestamp
+                frame.acquireRawDepthConfidenceImage().use { confidence ->
+                    if(confidence.width==depth.width && confidence.height==depth.height) {
+                        val sx=depth.width.toFloat()/dims[0];val sy=depth.height.toFloat()/dims[1]
+                        val dp=depth.planes[0];val cp=confidence.planes[0]
+                        // A repeated raw observation timestamp still has CURRENT-camera
+                        // reprojection. Expiry belongs to the camera frame, not this timestamp.
+                        for(i in raw.indices) {
+                            support[i]=TargetDepthSampler.measuredSupport(dp.buffer,cp.buffer,depth.width,depth.height,
+                                dp.rowStride,dp.pixelStride,cp.rowStride,cp.pixelStride,uv[i*2],uv[i*2+1])
+                            raw[i]=permitted(TargetDepthSampler.sample(dp.buffer,cp.buffer,depth.width,depth.height,
+                            dp.rowStride,dp.pixelStride,cp.rowStride,cp.pixelStride,
+                            k.focalLength[0]*sx,k.focalLength[1]*sy,k.principalPoint[0]*sx,
+                            k.principalPoint[1]*sy,uv[i*2],uv[i*2+1]))
+                        }
+                    }
+                }
             }
-            val center=hit(x,y) ?: return reject("noCenterDepthHit")
-            val hits=listOfNotNull(center,hit(x-delta,y),hit(x+delta,y),hit(x,y-delta),hit(x,y+delta))
-            if(!SurfaceDepthConsensus.supported(center.meters,hits.map { it.meters }))return reject("mixedSurface")
-            if(steadySince<0 || abs(center.meters-previous)>maxOf(.02f,center.meters*.05f)) {
-                steadySince=now;observations=0
+        } catch(_: Exception) { /* Computed depth remains independently available. */ }
+        status="noCenterDepth"
+        try {
+            frame.acquireDepthImage16Bits().use { depth ->
+                if(GuidanceDepthTiming.computedCurrent(frame.timestamp,depth.timestamp)) {
+                    val sx=depth.width.toFloat()/dims[0];val sy=depth.height.toFloat()/dims[1]
+                    val dp=depth.planes[0]
+                    for(i in computed.indices)computed[i]=permitted(if(acceptTarget!=null)
+                        TargetDepthSampler.computedSelected(dp.buffer,depth.width,depth.height,
+                        dp.rowStride,dp.pixelStride,k.focalLength[0]*sx,k.focalLength[1]*sy,
+                        k.principalPoint[0]*sx,k.principalPoint[1]*sy,uv[i*2],uv[i*2+1]) else
+                        TargetDepthSampler.computed(dp.buffer,depth.width,depth.height,
+                        dp.rowStride,dp.pixelStride,k.focalLength[0]*sx,k.focalLength[1]*sy,
+                        k.principalPoint[0]*sx,k.principalPoint[1]*sy,uv[i*2],uv[i*2+1]))
+                } else status="staleComputedDepth"
             }
-            previous=center.meters;observations++
-            val stable=observations>=3 && now-steadySince>=500
-            status=if(stable)"accepted" else "settling"
-            return if(stable)center else null
-        } catch(e: Exception) { return reject(e.javaClass.simpleName) }
+        } catch(_: Exception) { /* Never substitute a plane/background hit or lens position. */ }
+        for(i in raw.indices) {
+            val r=raw[i];val c=computed[i]
+            if(r!=null && c!=null && abs(r.meters-c.meters)>maxOf(.04f,minOf(r.meters,c.meters)*.1f)) {
+                status="conflictingDepth";continue
+            }
+            if(r==null && c!=null && !TargetDepthSampler.computedSupported(c,support[i])) {
+                status="unconfirmedComputedDepth";continue
+            }
+            val selected=r ?: c ?: continue
+            val source=if(r!=null)"confidentRawDepth" else "arcoreComputedDepthSurface"
+            if(r!=null && reprojected)reprojectedSamples++
+            status=if(r!=null)"acceptedRaw" else "acceptedComputed"
+            return Sample(selected.meters,pose.transformPoint(
+                floatArrayOf(selected.x,selected.y,selected.z)),source)
+        }
+        return null
     }
-    private fun reject(reason: String): Sample? { status=reason;steadySince=-1;observations=0;return null }
 }

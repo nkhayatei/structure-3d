@@ -48,7 +48,7 @@ void main() {
       final view = CameraMath.lookAt(eye, center, vm.Vector3(0, 1, 0));
       final proj =
           CameraMath.perspective(fovY, aspect, fitDist * 0.01, fitDist * 4 + radius * 4);
-      final mvp = proj * view;
+      final mvp = proj.multiplied(view);
 
       var minX = double.infinity, maxX = -double.infinity;
       var minY = double.infinity, maxY = -double.infinity;

@@ -27,6 +27,8 @@ void main() {
     messenger.setMockMethodCallHandler(method, (call) async {
       calls.add(call);
       switch (call.method) {
+        case 'openMvsAvailable':
+          return false;
         case 'querySupport':
           return {
             'supported': true,
@@ -92,8 +94,11 @@ void main() {
     expect(cleaned.headProfile?.capturedOn, profile.capturedOn);
   });
 
-  test('arbitrary objects default to measured surfaces without planar completion', () async {
-    await CaptureChannel.instance.startRecording(kind: ScanKind.object, objectSizeMeters: .25);
+  test(
+      'arbitrary objects default to measured surfaces without planar completion',
+      () async {
+    await CaptureChannel.instance
+        .startRecording(kind: ScanKind.object, objectSizeMeters: .25);
     expect((calls.last.arguments as Map)['planarSurfaces'], isFalse);
   });
 

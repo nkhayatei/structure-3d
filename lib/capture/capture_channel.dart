@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../model/scan.dart';
 import '../model/scan_kind.dart';
 import '../model/head_scan_profile.dart';
+import '../io/openmvs_texture.dart';
 import 'synthetic_scan.dart';
 
 /// The Dart side of the native capture bridge.
@@ -116,7 +117,7 @@ class CaptureChannel {
     }
     final Map<Object?, Object?> r =
         await _method.invokeMethod('finish') as Map<Object?, Object?>;
-    return _scanFromNative(r);
+    return _scanWithTextureFromNative(r);
   }
 
   Future<String> prepareFinish() async {
@@ -161,7 +162,7 @@ class CaptureChannel {
       {'id': id, 'original': original},
     );
     if (r == null) throw StateError('No saved scan returned');
-    return _scanFromNative(r);
+    return _scanWithTextureFromNative(r);
   }
 
   Future<Scan> reconstructSavedCapture(
@@ -208,7 +209,54 @@ class CaptureChannel {
     );
   }
 
+  static Future<Scan> _scanWithTextureFromNative(
+      Map<Object?, Object?> r) async {
+    final scan = _scanFromNative(r);
+    final directory = r['textureDirectory'];
+    if (directory is String && directory.isNotEmpty) {
+      await attachOpenMvsTexture(scan, directory);
+    }
+    return scan;
+  }
+
+  Future<bool> openMvsAvailable() async {
+    if (simulate) return false;
+    try {
+      return await _method.invokeMethod<bool>('openMvsAvailable') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  Future<({Scan scan, String directory})> reconstructOpenMvs(
+    String id,
+    double size, {
+    bool loadOnly = false,
+    bool mobileSurface = false,
+    int maxResolution = 960,
+    bool planarSurfaces = false,
+  }) async {
+    final r = await _method.invokeMapMethod<Object?, Object?>(
+      loadOnly ? 'loadOpenMvs' : 'reconstructOpenMvs',
+      {
+        'id': id,
+        'objectSizeMeters': size,
+        'mobileSurface': mobileSurface,
+        'maxResolution': maxResolution,
+        'planarSurfaces': planarSurfaces,
+      },
+    );
+    if (r == null || r['directory'] is! String) {
+      throw StateError('No OpenMVS result');
+    }
+    return (scan: _scanFromNative(r), directory: r['directory'] as String);
+  }
+
   /// Discard the session entirely.
+  Future<bool> cancelReconstruction() async => simulate
+      ? false
+      : (await _method.invokeMethod<bool>('cancelReconstruction') ?? false);
+
   Future<void> cancel() =>
       simulate ? Future<void>.value() : _method.invokeMethod('cancel');
 

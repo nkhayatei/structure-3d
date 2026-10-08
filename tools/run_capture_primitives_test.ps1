@@ -26,11 +26,13 @@ $jarPath = Join-Path $outputDir 'capture-tests.jar'
 $sources = @(
     (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/ScanPointStore.kt'),
     (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/YuvSnapshot.kt'),
+    (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/PhotoFrameQuality.kt'),
     (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/PhotoOrientation.kt'),
     (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/PhotoKeyframeSelector.kt'),
     (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/ObjectCaptureBounds.kt'),
     (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/ObjectTrackingPreview.kt'),
     (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/CaptureDistanceGuide.kt'),
+    (Join-Path $repoRoot 'android/app/src/main/kotlin/com/scan3d/structura/PhotoSurfaceGeometry.kt'),
     (Join-Path $repoRoot 'test/capture_primitives_test.kt')
 )
 & $JavaExe -cp ($compilerJars -join ';') org.jetbrains.kotlin.cli.jvm.K2JVMCompiler -no-stdlib -no-reflect -classpath $stdlib -d $jarPath @sources

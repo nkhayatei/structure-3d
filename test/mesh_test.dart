@@ -27,6 +27,35 @@ MeshData _cube() {
 }
 
 void main() {
+  test('photographic GLB colours are linear and do not receive double lighting',
+      () {
+    final mesh = _cube();
+    mesh.colors = Uint8List.fromList([
+      for (var i = 0; i < mesh.vertexCount; i++) ...[128, 10, 255, 255],
+    ]);
+    final built = GltfExporter.build(mesh);
+    expect(built.json['extensionsUsed'], ['KHR_materials_unlit']);
+    final material = (built.json['materials'] as List).single as Map;
+    expect((material['extensions'] as Map)['KHR_materials_unlit'], isEmpty);
+    final primitive =
+        ((built.json['meshes'] as List).single as Map)['primitives'] as List;
+    final attributes = (primitive.single as Map)['attributes'] as Map;
+    final accessor =
+        (built.json['accessors'] as List)[attributes['COLOR_0'] as int] as Map;
+    expect(accessor['componentType'], 5126);
+    final view = (built.json['bufferViews']
+        as List)[accessor['bufferView'] as int] as Map;
+    final offset = view['byteOffset'] as int;
+    final bytes = ByteData.sublistView(built.bin);
+    expect(bytes.getFloat32(offset, Endian.little), closeTo(.2158605, 1e-6));
+    expect(bytes.getFloat32(offset + 4, Endian.little),
+        closeTo(10 / 255 / 12.92, 1e-7));
+    expect(bytes.getFloat32(offset + 8, Endian.little), 1);
+    expect(bytes.getFloat32(offset + 12, Endian.little), 1);
+    final grey = GltfExporter.build(_cube());
+    expect(grey.json.containsKey('extensionsUsed'), isFalse);
+  });
+
   test('glTF exports JSON with a decodable embedded geometry buffer', () {
     final mesh = _cube();
     final json = jsonDecode(GltfExporter.encodeGltf(mesh)) as Map;

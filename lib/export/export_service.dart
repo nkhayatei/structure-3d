@@ -25,6 +25,16 @@ class ExportService {
     final safe = scan.name.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
     final path = p.join(dir.path, '$safe.${format.ext}');
 
+    if (format == ExportFormat.glb && scan.mesh.photoTexture != null) {
+      final source = scan.mesh.photoTexture!.sourceGlbPath;
+      if (source == null || !await File(source).exists()) {
+        throw const ExportException(
+            'فایل کامل مدل بافت‌دار موجود نیست؛ اسکن را دوباره بازسازی کنید.');
+      }
+      await File(source).copy(path);
+      return path;
+    }
+
     if (format == ExportFormat.usdz) {
       // native round-trip: hand the mesh over, get back a USDZ file path
       final blob = _packMeshForNative(scan.mesh);

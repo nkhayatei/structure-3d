@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../model/scan.dart';
 import 'optimize.dart';
+import '../processing/cancellation.dart';
 
 /// ScanProcessor — the stage that turns a RAW capture into a usable scan.
 ///
@@ -27,8 +28,16 @@ class ScanProcessor {
   static Future<Scan> process(
     Scan scan, {
     void Function(ProcessStage stage)? onStage,
+    ProcessingCancellation? cancellation,
   }) async {
+    cancellation?.check();
     if (scan.mesh.isEmpty) {
+      onStage?.call(ProcessStage.done);
+      return scan;
+    }
+    // A photo atlas is indexed by exact native faces/vertices. Re-welding or
+    // decimating it here destroys that mapping and discards fine image detail.
+    if (scan.mesh.photoTexture != null) {
       onStage?.call(ProcessStage.done);
       return scan;
     }
@@ -65,7 +74,10 @@ class ScanProcessor {
     onStage?.call(ProcessStage.cleaning);
     // compute() hops to an isolate; the heavy weld/island/decimate/normals run
     // there. The top-level entry point [_runProcess] must be a free function.
-    final result = await compute(_runProcess, request);
+    final result = cancellation == null
+        ? await compute(_runProcess, request)
+        : await cancellableCompute(_runProcess, request, cancellation);
+    cancellation?.check();
 
     onStage?.call(ProcessStage.done);
     return Scan(
@@ -97,7 +109,7 @@ class ScanProcessor {
     double? objectSizeMeters,
     bool preserveTopology = false,
   }) async {
-    if (mesh.isEmpty) return mesh;
+    if (mesh.isEmpty || mesh.photoTexture != null) return mesh;
     final request = _ProcessRequest(
       positions: mesh.positions,
       indices: mesh.indices,

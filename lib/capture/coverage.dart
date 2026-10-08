@@ -39,11 +39,18 @@ class CoverageGrid {
   void addVertices(Float32List positions) {
     for (var i = 0; i + 2 < positions.length; i += 3) {
       final x = positions[i], y = positions[i + 1], z = positions[i + 2];
+      if (!x.isFinite || !y.isFinite || !z.isFinite) continue;
       _cells.update(_key(x, y, z), (c) => c + 1, ifAbsent: () => 1);
       _min ??= Vector3(x, y, z);
       _max ??= Vector3(x, y, z);
-      _min!..x = math.min(_min!.x, x)..y = math.min(_min!.y, y)..z = math.min(_min!.z, z);
-      _max!..x = math.max(_max!.x, x)..y = math.max(_max!.y, y)..z = math.max(_max!.z, z);
+      _min!
+        ..x = math.min(_min!.x, x)
+        ..y = math.min(_min!.y, y)
+        ..z = math.min(_min!.z, z);
+      _max!
+        ..x = math.max(_max!.x, x)
+        ..y = math.max(_max!.y, y)
+        ..z = math.max(_max!.z, z);
     }
   }
 
@@ -73,25 +80,54 @@ class CoverageGrid {
     if (_min == null || _cells.length < 8) return null;
     final ctr = (_min! + _max!) * 0.5;
 
-    // Bucket density into 6 directions from the centre; the emptiest = the gap.
-    final dir = <String, int>{'left': 0, 'right': 0, 'up': 0, 'down': 0, 'front': 0, 'back': 0};
+    // Compare opposite ends of each observed axis. A flat floor carries no
+    // evidence about a missing ceiling or floor below it.
+    final span = _max! - _min!;
+    final dir = <String, int>{
+      'left': 0,
+      'right': 0,
+      'up': 0,
+      'down': 0,
+      'front': 0,
+      'back': 0
+    };
     for (final e in _cells.entries) {
       final ix = (e.key & 0x1FFFFF).toSigned(21);
       final iy = ((e.key >> 21) & 0x1FFFFF).toSigned(21);
       final iz = ((e.key >> 42) & 0x1FFFFF).toSigned(21);
-      final wx = ix * voxel, wy = iy * voxel, wz = iz * voxel;
-      if (wx < ctr.x) dir['left'] = dir['left']! + e.value; else dir['right'] = dir['right']! + e.value;
-      if (wy < ctr.y) dir['down'] = dir['down']! + e.value; else dir['up'] = dir['up']! + e.value;
-      if (wz < ctr.z) dir['back'] = dir['back']! + e.value; else dir['front'] = dir['front']! + e.value;
+      final wx = (ix + .5) * voxel,
+          wy = (iy + .5) * voxel,
+          wz = (iz + .5) * voxel;
+      if (wx < ctr.x)
+        dir['left'] = dir['left']! + e.value;
+      else
+        dir['right'] = dir['right']! + e.value;
+      if (wy < ctr.y)
+        dir['down'] = dir['down']! + e.value;
+      else
+        dir['up'] = dir['up']! + e.value;
+      if (wz < ctr.z)
+        dir['back'] = dir['back']! + e.value;
+      else
+        dir['front'] = dir['front']! + e.value;
     }
-    // find the emptiest axis end with a meaningful imbalance
-    final entries = dir.entries.toList()..sort((a, b) => a.value.compareTo(b.value));
-    final emptiest = entries.first;
-    final fullest = entries.last;
-    if (fullest.value == 0) return null;
-    final ratio = emptiest.value / fullest.value;
-    if (ratio > 0.5) return null; // coverage is fairly even — no strong hint
-    return CoverageHint(direction: emptiest.key, ratio: ratio);
+    CoverageHint? hint;
+    final axes = [
+      ('left', 'right', span.x),
+      ('down', 'up', span.y),
+      ('back', 'front', span.z)
+    ];
+    for (final axis in axes) {
+      if (axis.$3 < voxel * 2) continue;
+      final a = dir[axis.$1]!, b = dir[axis.$2]!;
+      final high = math.max(a, b);
+      if (high == 0) continue;
+      final ratio = math.min(a, b) / high;
+      if (ratio <= .5 && (hint == null || ratio < hint.ratio)) {
+        hint = CoverageHint(direction: a < b ? axis.$1 : axis.$2, ratio: ratio);
+      }
+    }
+    return hint;
   }
 
   void clear() {

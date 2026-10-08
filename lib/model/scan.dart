@@ -40,6 +40,7 @@ class MeshData {
     Float32List? normals,
     Uint8List? colors,
     this.extractionTruncated = false,
+    this.photoTexture,
   })  : normals = normals ?? Float32List(0),
         colors = colors ?? Uint8List(0);
 
@@ -47,6 +48,9 @@ class MeshData {
   final Uint32List indices;
   Float32List normals;
   Uint8List colors;
+
+  /// Original triangle topology is required: UVs are stored per face corner.
+  final MeshPhotoTexture? photoTexture;
 
   /// Native extraction reached its capacity; this is separate from decimation.
   final bool extractionTruncated;
@@ -86,6 +90,35 @@ class MeshData {
       normals.lengthInBytes +
       colors.lengthInBytes +
       indices.lengthInBytes;
+}
+
+class PhotoTextureAtlas {
+  PhotoTextureAtlas(this.width, this.height, this.rgba) {
+    if (width <= 0 || height <= 0 || rgba.length != width * height * 4) {
+      throw ArgumentError('Invalid photo texture pixels');
+    }
+  }
+  final int width, height;
+  final Uint8List rgba;
+}
+
+/// Pixel coordinates, top-left origin, six floats per face; one atlas ID per face.
+class MeshPhotoTexture {
+  MeshPhotoTexture(this.faceUvs, this.faceAtlases, this.atlases,
+      {this.sourceGlbPath}) {
+    if (faceUvs.length != faceAtlases.length * 6 ||
+        atlases.isEmpty ||
+        faceUvs.any((v) => !v.isFinite) ||
+        faceAtlases.any((id) => id >= atlases.length)) {
+      throw ArgumentError('Invalid mesh photo texture mapping');
+    }
+  }
+  final Float32List faceUvs;
+  final Uint32List faceAtlases;
+  final List<PhotoTextureAtlas> atlases;
+
+  /// Full-resolution native export; the decoded atlases above are for preview.
+  final String? sourceGlbPath;
 }
 
 /// A colored point cloud — the raw fusion product before/besides meshing.

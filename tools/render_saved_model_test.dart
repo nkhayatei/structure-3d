@@ -10,13 +10,19 @@ import 'package:structura/model/scan.dart';
 import 'package:structura/model/scan_kind.dart';
 import 'package:structura/ui/mesh_view.dart';
 import 'package:structura/ui/surface_rasterizer.dart';
+import 'package:structura/io/openmvs_texture.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test('render supplied saved meshes with the production viewer', () async {
+    const tag = String.fromEnvironment('RENDER_TAG');
+    final suffix = tag.isEmpty ? '' : '-$tag';
     const paths = String.fromEnvironment('MODEL_DIRS');
-    expect(paths, isNotEmpty,
-        reason: 'Pass MODEL_DIRS; no models are inferred.');
+    expect(
+      paths,
+      isNotEmpty,
+      reason: 'Pass MODEL_DIRS; no models are inferred.',
+    );
     for (final path in paths.split(',')) {
       final report =
           jsonDecode(File('$path/photo_report.json').readAsStringSync())
@@ -34,10 +40,10 @@ void main() {
         report['previewCameraPosition'] = [
           first['tx'],
           first['ty'],
-          first['tz']
+          first['tz'],
         ];
       }
-      final scan = await ScanProcessor.process(Scan(
+      var scan = Scan(
         id: path,
         createdAt: DateTime(2026),
         kind: ScanKind.object,
@@ -45,15 +51,41 @@ void main() {
         objectSizeMeters: (report['selectionMeters'] as num).toDouble(),
         reconstructionReport: report,
         mesh: MeshCodec.decodeMesh(
-            File(File('$path/photo_mesh.stm1').existsSync()
-                    ? '$path/photo_mesh.stm1' : '$path/mesh.stm1').readAsBytesSync()),
+          File(
+            File('$path/photo_mesh.stm1').existsSync()
+                ? '$path/photo_mesh.stm1'
+                : '$path/mesh.stm1',
+          ).readAsBytesSync(),
+        ),
         pointCloud: MeshCodec.decodeCloud(
-            File(File('$path/photo_cloud.stc1').existsSync()
-                    ? '$path/photo_cloud.stc1' : '$path/cloud.stc1').readAsBytesSync()),
-      ));
+          File(
+            File('$path/photo_cloud.stc1').existsSync()
+                ? '$path/photo_cloud.stc1'
+                : '$path/cloud.stc1',
+          ).readAsBytesSync(),
+        ),
+      );
+      if (File('$path/photo_uv.suv1').existsSync()) {
+        await attachOpenMvsTexture(scan, path);
+      } else {
+        scan = await ScanProcessor.process(scan);
+      }
       final timer = Stopwatch()..start();
       final pixels = rasterizeSurface(
-          SurfaceFrameRequest(scan.mesh, 480, 720, .6, .5, 1, 0, 0, false));
+        SurfaceFrameRequest(
+          scan.mesh,
+          480,
+          720,
+          .6,
+          .5,
+          1,
+          0,
+          0,
+          false,
+          detailCloud: scan.pointCloud,
+          detailTolerance: surfaceDetailTolerance(scan),
+        ),
+      );
       timer.stop();
       expect(pixels.where((v) => v != 0).length, greaterThan(1000));
       final stats = {
@@ -63,11 +95,15 @@ void main() {
         'mobilePerformanceMeasured': false,
       };
       for (final mode in [ShadeMode.solid, ShadeMode.points]) {
-        final png = await renderScanToPng(scan,
-            size: const ui.Size(900, 900), mode: mode);
-        File('$path/viewer-${mode.name}.png').writeAsBytesSync(png);
+        final png = await renderScanToPng(
+          scan,
+          size: const ui.Size(900, 900),
+          mode: mode,
+        );
+        File('$path/viewer-${mode.name}$suffix.png').writeAsBytesSync(png);
       }
-      File('$path/viewer-analysis.json').writeAsStringSync(jsonEncode(stats));
+      File('$path/viewer-analysis$suffix.json')
+          .writeAsStringSync(jsonEncode(stats));
       // ignore: avoid_print
       print('$path: $stats');
     }

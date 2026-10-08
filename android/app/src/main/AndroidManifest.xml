@@ -41,5 +41,9 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <service
+            android:name=".ReconstructionService"
+            android:exported="false"
+            android:process=":reconstruction" />
     </application>
 </manifest>

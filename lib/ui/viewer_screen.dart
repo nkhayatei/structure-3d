@@ -278,6 +278,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
   }
 
   Future<void> _autoClean() async {
+    if (_scan.mesh.photoTexture != null) {
+      _toast('مدل بافت‌دار آماده است؛ جزئیات عکس و سطح حفظ شدند.');
+      return;
+    }
     setState(() => _busy = true);
     // Runs the same pipeline as the post-capture pass, on a background isolate
     // (ScanProcessor.reclean → compute()), so a big mesh never janks the UI.
@@ -301,6 +305,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
   /// Merge drift-doubled geometry (the "two toilets" fix). Fuses the overlapping
   /// copies into one surface, then re-analyzes so the banner clears when resolved.
   Future<void> _fixDoubling() async {
+    if (_scan.mesh.photoTexture != null) {
+      _toast('برای اصلاح هندسهٔ مدل بافت‌دار، بازسازی عکس‌ها را انجام دهید.');
+      return;
+    }
     setState(() => _busy = true);
     final before = _scan.mesh.vertexCount;
     final merged = DeDrift.merge(_scan.mesh, cell: _driftCell);
@@ -403,10 +411,20 @@ class _ViewerScreenState extends State<ViewerScreen> {
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
             ),
             const SizedBox(height: Insets.s),
-            for (final f in ExportService.offered)
+            for (final f in (_scan.mesh.photoTexture == null
+                ? ExportService.offered
+                : [
+                    ExportFormat.glb,
+                    ...ExportService.offered.where((f) => f != ExportFormat.glb)
+                  ]))
               ListTile(
                 leading: const Icon(Icons.description_outlined),
                 title: Text(f.label),
+                subtitle: _scan.mesh.photoTexture == null
+                    ? null
+                    : Text(f == ExportFormat.glb
+                        ? 'مدل با بافت کامل عکس'
+                        : 'هندسه بدون بافت عکس'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () {
                   Navigator.pop(ctx);

@@ -34,6 +34,7 @@ void main() {
     'waiting',
     'trackingLost',
     'targetLost',
+    'surfaceUncertain',
   ]) {
     testWidgets('distance panel $state wraps at narrow width and large text',
         (tester) async {
@@ -67,8 +68,44 @@ void main() {
         ),
       );
       expect(tester.takeException(), isNull);
-      expect(find.textContaining('فوکوس قفل است'), findsOneWidget);
-      if (['waiting', 'trackingLost', 'targetLost'].contains(state)) {
+      if (state == 'waiting' ||
+          state == 'surfaceUncertain' ||
+          state == 'targetLost') {
+        expect(find.text('فاصله نامشخص؛ ثبت عکس ادامه دارد'), findsOneWidget);
+      }
+      expect(find.text('فوکوس قفل است'), findsOneWidget);
+      expect(tester.widget<Text>(find.text('فوکوس قفل است')).style!.color,
+          Colors.greenAccent);
+      expect(
+          find.byKey(const ValueKey('capture-distance-scale')), findsOneWidget);
+      final panel = tester.widget<Container>(
+        find
+            .descendant(
+              of: find.byType(CaptureGuidancePanel),
+              matching: find.byType(Container),
+            )
+            .first,
+      );
+      final border = (panel.decoration! as BoxDecoration).border! as Border;
+      if (state == 'good') {
+        expect(border.top.color, Colors.greenAccent);
+        expect(
+          tester.widget<Text>(find.text('30 cm')).style!.color,
+          Colors.greenAccent,
+        );
+      } else if (state == 'trackingLost') {
+        expect(border.top.color, Colors.redAccent);
+        expect(
+          tester.widget<Text>(find.text('—')).style!.color,
+          Colors.redAccent,
+        );
+      } else if (state == 'targetLost' || state == 'surfaceUncertain') {
+        expect(border.top.color, Colors.white70);
+        expect(find.text('فاصله نامشخص؛ ثبت عکس ادامه دارد'), findsOneWidget);
+        expect(find.textContaining('نشانگر'), findsNothing);
+      }
+      if (['waiting', 'trackingLost', 'targetLost', 'surfaceUncertain']
+          .contains(state)) {
         expect(find.text('—'), findsOneWidget);
       } else {
         expect(find.text('30 cm'), findsOneWidget);

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:math' as math;
 
 import '../model/scan.dart';
 
@@ -16,7 +17,8 @@ class GltfExporter {
     built.json['buffers'] = [
       {
         'byteLength': built.bin.length,
-        'uri': 'data:application/octet-stream;base64,${base64Encode(built.bin)}',
+        'uri':
+            'data:application/octet-stream;base64,${base64Encode(built.bin)}',
       },
     ];
     return jsonEncode(built.json);
@@ -42,7 +44,8 @@ class GltfExporter {
       final pad = (4 - (data.lengthInBytes % 4)) % 4;
       final padded = pad == 0
           ? data
-          : (Uint8List(data.lengthInBytes + pad)..setRange(0, data.lengthInBytes, data));
+          : (Uint8List(data.lengthInBytes + pad)
+            ..setRange(0, data.lengthInBytes, data));
       chunks.add(padded);
       final view = {
         'buffer': 0,
@@ -83,20 +86,30 @@ class GltfExporter {
 
     int? colorAccessor;
     if (hasColors) {
-      // glTF COLOR_0 as normalized UNSIGNED_BYTE VEC4
-      final cView = addView(m.colors, 34962);
+      // Capture colours are sRGB bytes; glTF vertex colours are linear. Export
+      // float channels so dark photographic details survive the conversion.
+      final linear = Float32List(m.vertexCount * 4);
+      for (var i = 0; i < linear.length; i++) {
+        final value = m.colors[i] / 255;
+        linear[i] = i % 4 == 3
+            ? value
+            : value <= .04045
+                ? value / 12.92
+                : math.pow((value + .055) / 1.055, 2.4).toDouble();
+      }
+      final cView = addView(_f32Bytes(linear), 34962);
       accessors.add({
         'bufferView': cView,
-        'componentType': 5121, // UNSIGNED_BYTE
+        'componentType': 5126, // FLOAT
         'count': m.vertexCount,
         'type': 'VEC4',
-        'normalized': true,
       });
       colorAccessor = accessors.length - 1;
     }
 
     // indices (UNSIGNED_INT)
-    final idxView = addView(_u32Bytes(m.indices), 34963 /* ELEMENT_ARRAY_BUFFER */);
+    final idxView =
+        addView(_u32Bytes(m.indices), 34963 /* ELEMENT_ARRAY_BUFFER */);
     accessors.add({
       'bufferView': idxView,
       'componentType': 5125, // UNSIGNED_INT
@@ -120,12 +133,15 @@ class GltfExporter {
 
     final json = {
       'asset': {'version': '2.0', 'generator': 'Structura'},
+      if (hasColors) 'extensionsUsed': ['KHR_materials_unlit'],
       'scene': 0,
       'scenes': [
-        {'nodes': [0]}
+        {
+          'nodes': [0],
+        }
       ],
       'nodes': [
-        {'mesh': 0, 'name': name}
+        {'mesh': 0, 'name': name},
       ],
       'meshes': [
         {
@@ -149,12 +165,15 @@ class GltfExporter {
             'roughnessFactor': 0.9,
           },
           'doubleSided': true,
+          // Measured photographic illumination must not be applied twice.
+          if (hasColors)
+            'extensions': {'KHR_materials_unlit': <String, dynamic>{}},
         }
       ],
       'accessors': accessors,
       'bufferViews': views,
       'buffers': [
-        {'byteLength': bin.lengthInBytes}
+        {'byteLength': bin.lengthInBytes},
       ],
     };
     return (json: json, bin: bin);
@@ -169,7 +188,8 @@ class GltfExporter {
     // pad JSON chunk to 4 bytes with spaces
     final jpad = (4 - (jsonBytes.length % 4)) % 4;
     if (jpad != 0) {
-      jsonBytes = Uint8List.fromList([...jsonBytes, ...List.filled(jpad, 0x20)]);
+      jsonBytes =
+          Uint8List.fromList([...jsonBytes, ...List.filled(jpad, 0x20)]);
     }
     var bin = built.bin;
     final bpad = (4 - (bin.lengthInBytes % 4)) % 4;

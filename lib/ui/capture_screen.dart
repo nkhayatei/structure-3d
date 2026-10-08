@@ -14,6 +14,8 @@ import 'theme.dart';
 import 'viewer_screen.dart';
 import 'scan_name_dialog.dart';
 import 'capture_guidance_panel.dart';
+import 'reconstruction_progress.dart';
+import '../processing/cancellation.dart';
 
 /// Live capture. Shows the native AR camera under Flutter chrome, a coverage
 /// ring, and start/stop controls.
@@ -42,13 +44,35 @@ class _CaptureScreenState extends State<CaptureScreen>
   double? _largestViewGapDegrees;
   int _processedPhotos = 0;
   int _totalPhotos = 0;
-  String _captureStatus = 'waitingForDepth';
+  String? _reconstructionPhase;
+  double? _nativeReconstructionFraction;
   bool _scanning = false;
   bool _cameraReady = false;
   bool _showReadyMessage = false;
   bool _recording = false;
   bool _recordStarting = false;
   bool _finishing = false;
+  ProcessingCancellation? _reconstructionCancellation;
+  bool _cancellingReconstruction = false;
+
+  Future<void> _cancelFinishing() async {
+    if (_reconstructionCancellation == null || _cancellingReconstruction) {
+      return;
+    }
+    setState(() => _cancellingReconstruction = true);
+    try {
+      await _channel.cancelReconstruction();
+      _reconstructionCancellation?.cancel();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _cancellingReconstruction = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('توقف بازسازی انجام نشد: $e')),
+        );
+      }
+    }
+  }
+
   bool _starting = false;
   bool _torchSupported = false;
   bool _torchOn = false;
@@ -59,7 +83,6 @@ class _CaptureScreenState extends State<CaptureScreen>
   String? _error;
   bool get _objectMode => widget.kind != ScanKind.environment;
   bool get _headMode => widget.kind == ScanKind.head;
-  int _headMarkersVisible = 0, _headMarkersSeen = 0, _headRegionsSeen = 0;
   bool _planarSurfaces = false;
   CaptureGuidance _guidance = const CaptureGuidance();
   Timer? _guideExpiry;
@@ -120,7 +143,7 @@ class _CaptureScreenState extends State<CaptureScreen>
           unawaited(_refreshTorchSupport());
           setState(() {
             _cameraReady = true;
-            _showReadyMessage = true;
+            _showReadyMessage = !_recording && !_recordStarting;
           });
           Future.delayed(const Duration(seconds: 2), () {
             if (mounted) setState(() => _showReadyMessage = false);
@@ -129,19 +152,37 @@ class _CaptureScreenState extends State<CaptureScreen>
           setState(() {
             _processedPhotos = e.frameCount;
             _totalPhotos = e.keyframes;
+            _nativeReconstructionFraction = null;
+            if (e.status.startsWith('photoTexture:')) {
+              final phase = e.status.substring('photoTexture:'.length);
+              final parts = phase.split(':');
+              if (parts.first == 'dense' || parts.first == 'mobileGeometry') {
+                _nativeReconstructionFraction =
+                    reconstructionFraction(phase, parts.first);
+              }
+              if (parts.first == 'mobileGeometry' && parts.length == 3) {
+                _processedPhotos = int.tryParse(parts[1]) ?? 0;
+                _totalPhotos = int.tryParse(parts[2]) ?? 0;
+              }
+              _reconstructionPhase = switch (parts.first) {
+                'texture' => 'در حال انتقال جزئیات عکس‌ها به سطح مدل...',
+                'mesh' => 'در حال آماده‌سازی سطح سه‌بعدی...',
+                'mobileGeometry' => 'در حال بازسازی عمق و سطح روی گوشی...',
+                'dense' => 'در حال بازسازی عمق سطح روی گوشی...',
+                'cached' => 'در حال بازکردن مدل و بافت ذخیره‌شده...',
+                'complete' => 'در حال آماده‌سازی مدل با بافت عکس...',
+                _ => 'در حال تطبیق عکس‌ها و آماده‌سازی بازسازی...',
+              };
+            }
           });
         } else {
           setState(() {
             _coverage = e.coverage;
             _vertexCount = e.vertexCount;
             _depthFps = e.depthFps;
-            _captureStatus = e.status;
             _keyframes = e.keyframes;
             _viewSectors = e.viewSectors;
             _largestViewGapDegrees = e.largestViewGapDegrees;
-            _headMarkersVisible = e.headMarkersVisible;
-            _headMarkersSeen = e.headMarkersSeen;
-            _headRegionsSeen = e.headRegionsSeen;
           });
         }
       });
@@ -220,6 +261,7 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (!mounted) return;
       setState(() {
         _recording = true;
+        _showReadyMessage = false;
         _preparedId = null;
         _captureName = null;
         _vertexCount = 0;
@@ -228,6 +270,8 @@ class _CaptureScreenState extends State<CaptureScreen>
         _largestViewGapDegrees = null;
         _processedPhotos = 0;
         _totalPhotos = 0;
+        _reconstructionPhase = null;
+        _nativeReconstructionFraction = null;
       });
     } catch (e) {
       if (!mounted) return;
@@ -259,15 +303,21 @@ class _CaptureScreenState extends State<CaptureScreen>
       if (!mounted) return;
       if (_captureName == null) throw StateError('نام اسکن وارد نشد.');
       await _channel.setCaptureName(_preparedId!, _captureName!);
+      final cancellation = ProcessingCancellation();
+      setState(() => _reconstructionCancellation = cancellation);
       final raw = await _channel.finish();
+      cancellation.check();
       raw.name = _captureName!;
       final scan = await ScanProcessor.process(
         raw,
+        cancellation: cancellation,
         onStage: (stage) {
           if (mounted) setState(() => _processStage = stage);
         },
       );
       if (!mounted) return;
+      cancellation.check();
+      _reconstructionCancellation = null;
       await _sub?.cancel();
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
@@ -301,6 +351,9 @@ class _CaptureScreenState extends State<CaptureScreen>
           ),
         ),
       );
+    } finally {
+      _reconstructionCancellation = null;
+      _cancellingReconstruction = false;
     }
   }
 
@@ -325,6 +378,7 @@ class _CaptureScreenState extends State<CaptureScreen>
     final screenSize = MediaQuery.sizeOf(context);
     final landscape = screenSize.width > screenSize.height;
     final guideReserve = MediaQuery.textScalerOf(context).scale(180) + 150;
+    final targetColor = captureDistanceColor(_guidance);
     return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(
@@ -376,41 +430,15 @@ class _CaptureScreenState extends State<CaptureScreen>
                 child: Icon(
                   Icons.center_focus_strong,
                   size: 54,
-                  color: _recording &&
-                          (_captureStatus == 'capturingPhotos'
-                              ? _keyframes >= 3
-                              : _captureStatus != 'targetWaiting')
-                      ? Colors.greenAccent
-                      : Colors.white,
+                  color: targetColor,
                 ),
               ),
             ),
           if (_cameraReady &&
-              _recording &&
+              !_recording &&
+              !_recordStarting &&
               !_finishing &&
-              _objectMode &&
-              !_simulate &&
-              Theme.of(context).platform == TargetPlatform.android)
-            Positioned(
-              left: 12,
-              bottom: 20,
-              width: MediaQuery.sizeOf(context).width / 3 - 12,
-              child: IgnorePointer(
-                child: ColoredBox(
-                  color: Colors.black54,
-                  child: Text(
-                    _headMode
-                        ? 'کلاه SC20 · آزمایشی\nاکنون $_headMarkersVisible نشانگر\nدیده‌شده $_headMarkersSeen/49 · $_headRegionsSeen/9 ناحیه\nشمارش کدها، نه پوشش سطح'
-                        : _vertexCount == 0
-                            ? 'پیش‌نمایش جسم\nدر انتظار نقاط؛ آرام حرکت کنید'
-                            : 'پیش‌نمایش جسم\n$_vertexCount نقطه · تقریبی',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.white70, fontSize: 10),
-                  ),
-                ),
-              ),
-            ),
-          if (_cameraReady && !_recording && !_finishing && !_simulate)
+              !_simulate)
             Positioned(
               left: Insets.l,
               right: landscape ? screenSize.width * .67 : Insets.l,
@@ -546,7 +574,34 @@ class _CaptureScreenState extends State<CaptureScreen>
                       ),
                     ),
                   const Spacer(),
-                  if (_cameraReady)
+                  if (_cameraReady &&
+                      (_recording || _recordStarting) &&
+                      _objectMode &&
+                      !_finishing)
+                    Flexible(
+                      flex: 4,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: .65),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: targetColor, width: 2),
+                        ),
+                        child: Text(
+                          'محدودهٔ ثبت\n${(_objectSizeMeters * 100).round()} × ${(_objectSizeMeters * 100).round()} × ${(_objectSizeMeters * 100).round()} cm',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            color: targetColor,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (_cameraReady && !_recording && !_recordStarting)
                     Flexible(
                       flex: 4,
                       child: CaptureCoverageChip(
@@ -602,7 +657,7 @@ class _CaptureScreenState extends State<CaptureScreen>
                 ),
               ),
             ),
-          if (_showReadyMessage)
+          if (_showReadyMessage && !_recording && !_recordStarting)
             Positioned.fill(
               child: Center(
                 child: Container(
@@ -637,10 +692,31 @@ class _CaptureScreenState extends State<CaptureScreen>
                     color: Colors.black.withValues(alpha: 0.7),
                     borderRadius: BorderRadius.circular(12),
                   ),
-                  child: _FinishingIndicator(
-                    stage: _processStage,
-                    processed: _processedPhotos,
-                    total: _totalPhotos,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _FinishingIndicator(
+                        stage: _processStage,
+                        processed: _processedPhotos,
+                        total: _totalPhotos,
+                        phase: _reconstructionPhase,
+                        fraction: _nativeReconstructionFraction,
+                      ),
+                      if (_reconstructionCancellation != null) ...[
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: _cancellingReconstruction
+                              ? null
+                              : _cancelFinishing,
+                          icon: const Icon(Icons.stop_circle_outlined),
+                          label: Text(
+                            _cancellingReconstruction
+                                ? 'در حال انصراف...'
+                                : 'انصراف از بازسازی',
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ),
@@ -661,8 +737,6 @@ class _CaptureScreenState extends State<CaptureScreen>
                           startPending: _recordStarting,
                           onStart: _startRecording,
                           onFinish: _finish,
-                          verts: _vertexCount,
-                          status: _captureStatus,
                         ),
                       ),
               ),
@@ -728,7 +802,7 @@ class CaptureCoverageChip extends StatelessWidget {
               simulated
                   ? '${(coverage * 100).round()}%  ·  ${_fmt(verts)} pts'
                   : photos
-                      ? '$keyframes عکس · ${_fmt(verts)} نقطه${viewSectors == null || !(largestViewGapDegrees?.isFinite ?? false) ? '' : '\nتخمین نماهای دور جسم: $viewSectors از ۱۲ · فاصلهٔ جاافتاده: ${largestViewGapDegrees!.round()}°'}'
+                      ? '$keyframes عکس · ${_fmt(verts)} نقطه${viewSectors == null || !(largestViewGapDegrees?.isFinite ?? false) ? '' : '\nتخمین نماهای دور جسم: $viewSectors از 12 · فاصلهٔ جاافتاده: ${largestViewGapDegrees!.round()}°'}'
                       : '${_fmt(verts)} نقطه  ·  ${depthFps.toStringAsFixed(1)} فریم عمق/ثانیه',
               style: const TextStyle(fontSize: 13, color: Colors.white),
             ),
@@ -750,8 +824,6 @@ class _CaptureButton extends StatelessWidget {
     this.startPending = false,
     required this.onStart,
     required this.onFinish,
-    required this.verts,
-    required this.status,
   });
 
   final bool scanning;
@@ -760,8 +832,6 @@ class _CaptureButton extends StatelessWidget {
   final bool startPending;
   final VoidCallback onStart;
   final VoidCallback onFinish;
-  final int verts;
-  final String status;
 
   @override
   Widget build(BuildContext context) {
@@ -800,73 +870,49 @@ class _CaptureButton extends StatelessWidget {
       );
     }
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Text(
-          switch (status) {
-            'capturingPhotos' =>
-              'در حال ثبت عکس؛ جسم را ثابت نگه دارید و دور آن حرکت کنید',
-            'photoCapacity' =>
-              'ظرفیت عکس‌ها کامل شد؛ ثبت را تمام کنید تا مدل روی گوشی ساخته شود',
-            'refiningPhotoCoverage' =>
-              'در حال ثبت زاویه‌های تازه؛ همه وجه‌های جسم را پوشش دهید',
-            'photoOrbitIncomplete' =>
-              'هنوز زاویه‌هایی جا افتاده؛ با حفظ جسم در مرکز، دور آن و از بالا ثبت کنید',
-            'trackingLost' => 'ردیابی قطع شده؛ لحظه‌ای گوشی را ثابت نگه دارید',
-            'targetWaiting' =>
-              'عمق مرکز جسم هنوز ثبت نشده؛ جسم را هدف بگیرید و آرام زاویه را تغییر دهید',
-            'depthSparse' =>
-              'عمق قابل‌اعتماد کم است؛ نور و بافت سطح را بررسی کنید',
-            'waitingForDepth' =>
-              'در انتظار عمق؛ با حرکت آرام، زاویهٔ دید را تغییر دهید',
-            'capacity' =>
-              'ظرفیت پر شده؛ نقاط قبلی در حال اصلاح‌اند. اسکن را تمام کنید',
-            _ => verts == 0
-                ? 'در انتظار اولین نقاط عمق...'
-                : 'در حال ثبت و اصلاح سطوح؛ دور جسم آرام حرکت کنید',
-          },
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 13,
-            fontWeight: FontWeight.bold,
-          ),
-        ),
-        const SizedBox(height: Insets.s),
-        FloatingActionButton(
-          onPressed: onFinish,
-          backgroundColor: Colors.white,
-          foregroundColor: Colors.black,
-          shape: const CircleBorder(
-            side: BorderSide(color: Color(0xFF4CC2FF), width: 4),
-          ),
-          child: const Icon(Icons.check, size: 34),
-        ),
-      ],
+    return FloatingActionButton(
+      onPressed: onFinish,
+      backgroundColor: Colors.white,
+      foregroundColor: Colors.black,
+      shape: const CircleBorder(
+        side: BorderSide(color: Color(0xFF4CC2FF), width: 4),
+      ),
+      child: const Icon(Icons.check, size: 34),
     );
   }
 }
 
 class _FinishingIndicator extends StatelessWidget {
-  const _FinishingIndicator({this.stage, this.processed = 0, this.total = 0});
+  const _FinishingIndicator(
+      {this.stage,
+      this.processed = 0,
+      this.total = 0,
+      this.phase,
+      this.fraction});
 
   final ProcessStage? stage;
   final int processed;
   final int total;
+  final String? phase;
+  final double? fraction;
 
   @override
   Widget build(BuildContext context) {
     final label = stage?.label ??
+        phase ??
         (total > 0
             ? 'بازسازی عکس‌ها روی گوشی: $processed از $total'
             : 'در حال تطبیق عکس‌ها و اصلاح موقعیت دوربین...');
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        CircularProgressIndicator(
-          color: Colors.white,
-          value: stage == null && total > 0 ? processed / total : null,
+        SizedBox(
+          width: 240,
+          child: ReconstructionProgress(
+            value: stage == null
+                ? fraction ?? (total > 0 ? processed / total : null)
+                : null,
+          ),
         ),
         const SizedBox(height: Insets.m),
         Text(

@@ -75,10 +75,9 @@ class ArCameraView(
   private var objectBounds: ObjectCaptureBounds? = null
   private val distanceGuide = CaptureDistanceGuide()
   private val depthSurfaceProbe = DepthSurfaceProbe()
+  private val photoSurfaceProbe = PhotoSurfaceProbe()
   private var guidanceAnchor: Anchor? = null
   private var lastGuidanceSampleMs = 0L
-  private var lastGuidanceDepthTimestamp = -1L
-  private var lastGuidanceRawMs = -1L
   private var lastGuidanceEventMs = 0L
   private var guidanceTargetVisible = true
   private var lastGuidanceWorld: FloatArray? = null
@@ -171,7 +170,7 @@ class ArCameraView(
   }
 
   override fun dispose() {
-    queueEvent { cancelSessionLocked() }
+    queueEvent { cancelSessionLocked();photoSurfaceProbe.close() }
     CaptureSessionBridge.detach(this)
     onPause()
   }
@@ -204,8 +203,9 @@ class ArCameraView(
         objectBounds = null
         distanceGuide.reset()
         depthSurfaceProbe.reset()
+        photoSurfaceProbe.reset()
         guidanceAnchor?.detach();guidanceAnchor=null
-        lastGuidanceSampleMs=0L;lastGuidanceDepthTimestamp=-1L;lastGuidanceRawMs=-1L;lastGuidanceEventMs=0L
+        lastGuidanceSampleMs=0L;lastGuidanceEventMs=0L
         guidanceTargetVisible=true;lastGuidanceWorld=null
         objectPreview.clear()
         lastDepthAttemptMs = 0L
@@ -302,7 +302,12 @@ class ArCameraView(
       scanAnchor = null
       scanLogger.startSession(objectSizeMeters != null, scanKind == "head")
       statsStartedMs = SystemClock.elapsedRealtime()
-      if(distanceGuide.stable && distanceGuide.lockReference(statsStartedMs)) {
+      // Before Record the centre may have been on the background. Object/head
+      // guidance must establish its reference against the actual capture selection.
+      guidanceAnchor?.detach();guidanceAnchor=null
+      if(objectSizeMeters!=null) {
+        distanceGuide.reset();photoSurfaceProbe.reset();guidanceTargetVisible=true;lastGuidanceWorld=null
+      } else if(distanceGuide.stable && distanceGuide.lockReference(statsStartedMs)) {
         lastGuidanceWorld?.let { point ->
           guidanceAnchor?.detach()
           guidanceAnchor=session?.createAnchor(Pose.makeTranslation(point))
@@ -375,27 +380,54 @@ class ArCameraView(
       .put("distanceReferenceMeters",distanceGuide.reference ?: org.json.JSONObject.NULL)
       .put("distanceMinMeters",distanceGuide.lower ?: org.json.JSONObject.NULL)
       .put("distanceMaxMeters",distanceGuide.upper ?: org.json.JSONObject.NULL)
-      .put("distanceSource",distanceGuide.referenceSource ?: org.json.JSONObject.NULL).toString())
+      .put("distanceSource",distanceGuide.referenceSource ?: org.json.JSONObject.NULL)
+      .put("distanceGuidanceVersion","rgb-anchor-distance-v6")
+      .put("photoDistanceStatus",photoSurfaceProbe.status)
+      .put("distanceLastSampleStatus",depthSurfaceProbe.status)
+      .put("distanceReprojectedSamples",depthSurfaceProbe.reprojectedSamples).toString())
     preparedScanPath=scanPath
     return scanPath
   }
 
-  fun finishSession(): Map<String, Any?> {
+  fun finishSession(job: ReconstructionWorker.Job? = null): Map<String, Any?> {
     val scanPath=prepareFinishSession()
     var mesh: ByteArray
     val cloud: ByteArray
+    var modelDirectory=File(scanPath)
     if (objectSizeMeters != null) {
-      val result = PhotoReconstructor.reconstruct(File(scanPath), objectSizeMeters!!,
-        object : PhotoReconstructor.Progress {
-          override fun onProgress(completed: Int, total: Int) {
+      if(job!=null) {
+        val texturedObject=scanKind=="object" && android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a") &&
+          runCatching { OpenMvsReconstructor.backendVersion().startsWith("OpenMVS-") }.getOrDefault(false)
+        modelDirectory=job.run(File(scanPath),objectSizeMeters!!,planar=completePlanarSurfaces,
+          openMvs=texturedObject,mobileSurface=false,openMvsResolution=640,
+          onPhase={ phase -> activity.runOnUiThread { CaptureSessionBridge.eventSink?.success(mapOf(
+            "type" to "processing","status" to "photoTexture:$phase","frameCount" to 0,"keyframes" to 0)) } },
+          head=scanKind=="head",onProgress={ completed,total ->
             activity.runOnUiThread { CaptureSessionBridge.eventSink?.success(mapOf(
               "type" to "processing", "status" to "reconstructingPhotos",
               "coverage" to completed.toDouble() / total, "keyframes" to total,
               "frameCount" to completed, "vertexCount" to 0)) }
-          }
-        }, planarSurfaces = completePlanarSurfaces, headMode = scanKind == "head", context = activity)
-      mesh = result.first
-      cloud = result.second
+          })
+        job.ensureActive()
+        mesh=File(modelDirectory,"photo_mesh.stm1").readBytes()
+        cloud=File(modelDirectory,"photo_cloud.stc1").readBytes()
+      } else {
+        val result=PhotoReconstructor.reconstruct(File(scanPath),objectSizeMeters!!,
+          planarSurfaces=completePlanarSurfaces,headMode=scanKind=="head",context=activity)
+        mesh=result.first;cloud=result.second
+      }
+    } else {
+    if(job!=null) {
+      job.ensureActive()
+      val input=java.nio.ByteBuffer.allocate(36+pointCount*24).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .putInt(0x31564e45).putInt(pointCount)
+      for(value in floatArrayOf(minX,maxX,minY,maxY,minZ,maxZ,VOXEL_SIZE))input.putFloat(value)
+      for(i in 0 until pointCount*3) { if(i%4096==0)job.ensureActive();input.putFloat(points[i]) }
+      for(i in 0 until pointCount*3) { if(i%4096==0)job.ensureActive();input.putFloat(cameraOrigins[i]) }
+      File(scanPath,"environment_meshing_input.bin").writeBytes(input.array())
+      modelDirectory=job.run(File(scanPath),0f,environment=true)
+      mesh=File(modelDirectory,"photo_mesh.stm1").readBytes()
+      cloud=File(modelDirectory,"photo_cloud.stc1").readBytes()
     } else {
     try {
       if (pointCount == 0 || minX == Float.POSITIVE_INFINITY) {
@@ -412,7 +444,13 @@ class ArCameraView(
     
     cloud = encodeStc1(points.copyOf(pointCount * 3))
     }
+    }
     // Keep the exact native result beside the source frames for scan diagnosis.
+    job?.ensureActive()
+    if(modelDirectory != File(scanPath)) {
+      File(scanPath,"latest_reconstruction.json").writeText(org.json.JSONObject()
+        .put("directory",modelDirectory.name).toString())
+    }
     File(scanPath, "mesh.stm1").writeBytes(mesh)
     File(scanPath, "cloud.stc1").writeBytes(cloud)
     // Depth API support does not establish that a device has a ToF sensor.
@@ -431,7 +469,8 @@ class ArCameraView(
       "objectSizeMeters" to (objectSizeMeters ?: 0f),
       "scanKind" to scanKind,
       "headProfile" to HeadScanMetadata.read(File(scanPath)),
-      "reconstructionReport" to PhotoReconstructor.report(File(scanPath)),
+      "reconstructionReport" to PhotoReconstructor.report(modelDirectory),
+      "textureDirectory" to modelDirectory.absolutePath.takeIf { File(modelDirectory,"photo_uv.suv1").isFile },
     )
   }
 
@@ -448,6 +487,7 @@ class ArCameraView(
     guidanceAnchor?.detach();guidanceAnchor=null
     distanceGuide.reset()
     depthSurfaceProbe.reset()
+    photoSurfaceProbe.reset()
     scanAnchor = null
     try {
       session?.pause()
@@ -630,57 +670,49 @@ class ArCameraView(
 
   private fun updateCaptureGuidance(frame: Frame) {
     val now=SystemClock.elapsedRealtime()
-    if(!tracking)distanceGuide.invalidate()
-    if(tracking && hasTof && now-lastGuidanceSampleMs>=100) {
+    if(!tracking) { distanceGuide.invalidate();depthSurfaceProbe.reset();photoSurfaceProbe.reset();guidanceTargetVisible=true }
+    if(tracking && now-lastGuidanceSampleMs>=100) {
       lastGuidanceSampleMs=now
-      var meters: Float?=null
-      var world: FloatArray?=null
-      var source="confidentRawDepth"
-      try {
-        frame.acquireRawDepthImage16Bits().use { depth ->
-          if(depth.timestamp!=lastGuidanceDepthTimestamp) {
-            lastGuidanceDepthTimestamp=depth.timestamp
-            lastGuidanceRawMs=now
-          }
-          if(now-lastGuidanceRawMs in 0..700) {
-            frame.acquireRawDepthConfidenceImage().use { confidence ->
-              val k=frame.camera.textureIntrinsics;val dims=k.imageDimensions
-              val sx=depth.width.toFloat()/dims[0];val sy=depth.height.toFloat()/dims[1]
-              val uv=FloatArray(2)
-              frame.transformCoordinates2d(Coordinates2d.VIEW_NORMALIZED,floatArrayOf(.5f,.5f),
-                Coordinates2d.TEXTURE_NORMALIZED,uv)
-              val dp=depth.planes[0];val cp=confidence.planes[0]
-              // ARCore guarantees the confidence map corresponds to this Frame's
-              // raw depth. Its timestamp is not documented as equal to raw depth's
-              // observation timestamp (which can survive depth reprojection).
-              val sample=if(confidence.width==depth.width && confidence.height==depth.height)
-                TargetDepthSampler.sample(dp.buffer,cp.buffer,depth.width,depth.height,dp.rowStride,dp.pixelStride,
-                  cp.rowStride,cp.pixelStride,k.focalLength[0]*sx,k.focalLength[1]*sy,
-                  k.principalPoint[0]*sx,k.principalPoint[1]*sy,uv[0],uv[1]) else null
-              if(sample!=null) {
-                meters=sample.meters
-                world=frame.camera.pose.transformPoint(floatArrayOf(sample.x,sample.y,sample.z))
-              }
-            }
-          }
-        }
-      } catch (_: com.google.ar.core.exceptions.NotYetAvailableException) {
-        // No stale/fabricated distance; event() expires measurements after 700 ms.
-      } catch (e: Exception) { android.util.Log.d(TAG,"Distance sample unavailable",e) }
-      if(world==null)depthSurfaceProbe.sample(frame,viewportWidth,viewportHeight,now)?.let {
-        meters=it.meters;world=it.world;source="arcoreComputedDepthSurface"
+      val trackedSelection=objectPreview.bounds
+      val trackedAnchor=scanAnchor?.takeIf { it.trackingState==TrackingState.TRACKING }
+      val targetTest: ((FloatArray)->Boolean)? = if(recording && objectSizeMeters!=null && trackedSelection!=null && trackedAnchor!=null) {
+        val inverse=trackedAnchor.pose.inverse();
+        { point: FloatArray -> GuidanceSurfaceBounds.compatible(
+          floatArrayOf(trackedSelection.x,trackedSelection.y,trackedSelection.z),
+          inverse.transformPoint(point),trackedSelection.size) }
+      } else null
+      var sample=if(hasTof)depthSurfaceProbe.sample(frame,viewportWidth,viewportHeight,now,targetTest) else null
+      if(sample==null && scanKind=="object") {
+        session?.let { photoSurfaceProbe.update(frame,now,it) }
+        sample=photoSurfaceProbe.sample(frame,now)
       }
-      val point=world;val distance=meters
-      if(point==null || distance==null) { distanceGuide.invalidate();lastGuidanceWorld=null }
+      if(sample==null) {
+        distanceGuide.missing()
+        if(distanceGuide.current(now)==null)lastGuidanceWorld=null
+      }
       else {
+        val point=sample.world;val distance=sample.meters
         val locked=guidanceAnchor
-        guidanceTargetVisible=locked==null || (locked.trackingState==TrackingState.TRACKING &&
-          kotlin.math.sqrt(point.indices.sumOf { i ->
-            val delta=(point[i]-locked.pose.translation[i]).toDouble();delta*delta
-          })<=maxOf(.12,((objectSizeMeters ?: .3f)+.03f).toDouble()))
+        val selection=objectPreview.bounds
+        val captureAnchor=scanAnchor
+        val photoSurface=sample.source=="photoTriangulatedSurface"
+        val targetEstablished=photoSurface || objectSizeMeters==null || (selection!=null && captureAnchor?.trackingState==TrackingState.TRACKING)
+        guidanceTargetVisible=if(photoSurface) {
+          // Estimated inset bounds can themselves be on the wrong background.
+          // RGB triangulation establishes its own supported subject surface.
+          locked==null || (locked.trackingState==TrackingState.TRACKING &&
+            GuidanceSurfaceBounds.compatible(locked.pose.translation,point,objectSizeMeters))
+        } else if(recording && objectSizeMeters!=null && !targetEstablished) {
+          false // A visible camera frame is not evidence that the subject's depth was selected.
+        } else if(objectSizeMeters!=null && selection!=null && captureAnchor?.trackingState==TrackingState.TRACKING) {
+          val local=captureAnchor.pose.inverse().transformPoint(point)
+          GuidanceSurfaceBounds.compatible(floatArrayOf(selection.x,selection.y,selection.z),local,selection.size)
+        } else objectSizeMeters==null || locked==null ||
+          (locked.trackingState==TrackingState.TRACKING &&
+            GuidanceSurfaceBounds.compatible(locked.pose.translation,point,objectSizeMeters))
         if(guidanceTargetVisible) {
-          distanceGuide.observe(distance,now,source);lastGuidanceWorld=point
-          if(recording && distanceGuide.reference==null && distanceGuide.stable && distanceGuide.lockReference(now))
+          distanceGuide.observe(distance,now,sample.source);lastGuidanceWorld=point
+          if(recording && targetEstablished && distanceGuide.reference==null && distanceGuide.stable && distanceGuide.lockReference(now))
             guidanceAnchor=session?.createAnchor(Pose.makeTranslation(point))
         } else distanceGuide.invalidate()
       }
@@ -688,7 +720,12 @@ class ArCameraView(
     if(now-lastGuidanceEventMs<200)return
     lastGuidanceEventMs=now
     val event=distanceGuide.event(now,tracking,guidanceTargetVisible).toMutableMap()
-    if(!hasTof)event["distanceState"]="unavailable"
+    if(tracking && event["distanceMeters"]==null && depthSurfaceProbe.status=="unconfirmedComputedDepth")
+      event["distanceState"]="surfaceUncertain"
+    if(!hasTof && scanKind!="object")event["distanceState"]="unavailable"
+    event["distanceSampleStatus"]=depthSurfaceProbe.status
+    event["photoDistanceStatus"]=photoSurfaceProbe.status
+    if(now%2000<200)android.util.Log.d(TAG,"Distance ${depthSurfaceProbe.status}: meters=${event["distanceMeters"]} source=${event["distanceSource"]} reference=${distanceGuide.reference} compatible=$guidanceTargetVisible selected=${objectPreview.bounds}")
     event["type"]="guidance"
     event["focusState"]=sharedFocusCamera?.state ?: "unavailable"
     activity.runOnUiThread { CaptureSessionBridge.eventSink?.success(event) }

@@ -773,3 +773,100 @@ API references: [ARCore shared camera](https://developers.google.com/ar/referenc
 [ARCore Frame depth/confidence](https://developers.google.com/ar/reference/java/com/google/ar/core/Frame),
 [ARCore DepthPoint](https://developers.google.com/ar/reference/java/com/google/ar/core/DepthPoint),
 [Apple lens-position focus lock](https://developer.apple.com/documentation/avfoundation/avcapturedevice/setfocusmodelocked(lensposition:completionhandler:)).
+
+### 2026-10-06: compact recording interface
+
+During recording, the preparation instructions, coverage/photo counters,
+point-preview caption and long text above the finish button are hidden. The
+object/head capture-volume dimensions remain in a small bordered card, alongside
+the compact distance panel and normal camera/finish controls. Native point
+rendering remains visible. Starting a record also hides the preparation controls
+while focus confirmation is pending, preventing edits to the already-submitted
+capture volume. The transient Ready message cannot cover an active recording.
+
+The reticle, size-card border/text and distance-card border/text use current
+guidance: valid/stable surface or a good distance is green, near/far or uncertain
+surface association is orange, actual AR tracking loss or changed focus is red,
+and unavailable measurements remain neutral. Historical photo counts no longer
+determine the reticle's colour.
+The recording distance panel keeps the approximate-distance caption, short
+distance/error instruction and reference band; its extra focus/source footer is
+hidden visually, with focus state retained in accessibility semantics. Before
+recording, the full preparation and focus information remain available.
+
+All fourteen focused Flutter checks passed, including narrow layouts, green/red
+border/number rendering and uncertain-surface feedback. Targeted Dart analysis
+reports no issues. The normal Android profile build completed successfully.
+
+The distance guide's first surface anchor is not the centre of the subject.
+Comparing subsequent surface points with only one capture-volume side rejected
+valid views near opposite corners. Android now admits the full volume diagonal
+(sqrt(3) times its side, plus 3 cm); environment mode permits movement between
+different surfaces. Invalid coordinates and distant unrelated points remain
+rejected. A missing depth sample or lost AR tracking clears the old association
+flag, preventing an earlier mismatch from remaining latched after recovery.
+This is a geometric association heuristic, not a visual subject-identity tracker.
+An association failure is now surfaceUncertain with orange feedback and no
+distance reading; it no longer accuses the user of aiming off the subject.
+
+Host Kotlin regressions passed for opposite corners at two volume sizes,
+unrelated surfaces, environment movement and invalid coordinates. The same
+diagonal/state logic was applied to iOS source; it has not been built or tested
+on iPhone from this Windows workspace. A new physical orbit scan is still needed
+to evaluate this association change in real capture conditions. Focus locking,
+depth confidence thresholds and reconstruction geometry were not changed.
+
+Installed successfully with `adb install -r`, then launched MainActivity. The
+installed APK, normal output and Flutter alias match SHA256
+`9e358246c298c1d55081ec3d864a05748c007c61acc8723a8bc910537d2129e3`.
+The exact APK and focused validation logs are archived in
+`build/verified-builds/20261006-compact-target-guide/`. Saved scans were not
+deleted, rebuilt or replaced during this installation.
+
+### 2026-10-06: photographic surface colour and display detail
+
+Measured RGB surfaces no longer receive a second artificial Lambert light in
+the software rasterizer or canvas fallback. Grey and analytical height views
+retain shading. Settled viewer frames use physical display pixels up to a
+1440-pixel longest side; gesture frames remain capped at 720 and coalesce into
+a full-resolution frame after release. This improves display sampling, not
+captured photo or mesh resolution.
+
+The solid viewer and saved PNG project measured point-cloud RGB onto existing
+visible mesh pixels. A separate perspective-correct camera-depth buffer admits
+only samples within the reconstruction voxel tolerance (1–4 mm, default 2 mm).
+A 1.25-pixel footprint and nearest-support score preserve local colour detail;
+samples behind unrelated surfaces or over transparent holes do not draw. Low
+or non-finite confidence samples are skipped when confidence is available.
+Work is limited to 350,000 sampled points. This is measured colour detail, not a
+photographic UV atlas, a new surface, or a guarantee of continuous photo texture.
+Sparse/inconsistent cloud colours can still look grainy.
+
+glTF/GLB now converts stored sRGB bytes to linear float COLOR_0 and uses optional
+KHR_materials_unlit for coloured meshes. Uncoloured meshes retain normal PBR
+shading; compatible consumers avoid double lighting. The point-detail overlay
+is a viewer/PNG feature, not a texture baked into exported GLB. A UV photographic
+atlas remains missing. Reference:
+[Khronos unlit material specification](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_materials_unlit).
+
+All 27 focused renderer/camera/mesh/export tests passed, including unchanged
+hole alpha, rejected foreground/rear colours, small measured marks, orbit colour
+constancy, physical display resolution and linear GLB colour values. Targeted
+analysis has no errors or warnings; 77 informational style/deprecation findings
+remain. Saved nn and bbb meshes were read and rendered without reconstructing
+photos; tagged images preserve the earlier comparison images. Original nn
+raster time was 150 ms, bbb 112 ms and nn's active reconstruction 176 ms at
+480x720 on this computer; these are not phone frame-rate measurements.
+
+The Android profile build succeeded and was installed with data preserved.
+Solid rendering of saved nn was observed on S24 Ultra. Existing mesh/cloud files
+and reconstruction selection remained unchanged. Before-install phone view
+included an in-memory optimized mesh; phone screenshots alone are not a matched
+geometry comparison. The tagged desktop comparisons use identical saved inputs.
+Model holes and incomplete coverage remain visible; geometry quality has not
+been repaired by this renderer update. No iPhone build/test was performed.
+
+Installed APK, normal output and Flutter alias match SHA256
+`f8cf954c42346dbd2ddd376f2dff590593658b23a6dd8f8384b03f9ea115c8bf`.
+The exact APK and verification logs are archived in
+`build/verified-builds/20261006-surface-detail/`.

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -8,6 +7,10 @@ import '../capture/capture_channel.dart';
 import '../mesh/scan_processor.dart';
 import '../model/scan_kind.dart';
 import 'viewer_screen.dart';
+import '../io/openmvs_texture.dart';
+import 'openmvs_review_screen.dart';
+import '../processing/cancellation.dart';
+import 'reconstruction_progress.dart';
 
 /// Reuse the original photos on the phone; no new capture or transfer required.
 class PhotoRebuildScreen extends StatefulWidget {
@@ -24,12 +27,52 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
   Uint8List? _preview;
   bool _loading = true;
   bool _working = false;
+  bool _openMvsAvailable = false;
   bool _planarSurfaces = false;
   double _size = .15;
   String? _error;
   String _status = 'در حال تطبیق عکس‌ها و اصلاح موقعیت دوربین...';
   double? _progress;
   StreamSubscription<CaptureEvent>? _events;
+  Timer? _elapsedTimer;
+  Stopwatch? _reconstructionClock;
+  ProcessingCancellation? _cancellation;
+  bool _cancelling = false;
+  final _scroll = ScrollController();
+  void _revealError() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _scroll.hasClients) {
+        _scroll.animateTo(
+          0,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  Future<void> _cancelReconstruction() async {
+    if (_cancellation == null || _cancelling) return;
+    setState(() {
+      _cancelling = true;
+      _status = 'در حال توقف بازسازی...';
+    });
+    try {
+      await _channel.cancelReconstruction();
+      _cancellation?.cancel();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _cancelling = false;
+          _error = 'توقف بازسازی انجام نشد: $e';
+        });
+      }
+    }
+  }
+
+  bool _wasCancelled(Object e) =>
+      e is ProcessingCancelled ||
+      (e is PlatformException && e.code == 'reconstruction_cancelled');
 
   @override
   void initState() {
@@ -39,21 +82,25 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
 
   Future<void> _load() async {
     try {
+      _channel.simulate = false;
+      final openMvsAvailable = await _channel.openMvsAvailable();
       final captures = await _channel.listPhotoCaptures();
       if (!mounted) return;
       setState(() {
+        _openMvsAvailable = openMvsAvailable;
         _captures = captures;
         _loading = false;
       });
       if (captures.isNotEmpty) await _select(captures.first);
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _loading = false;
           _error = e is PlatformException
               ? e.message ?? 'فهرست اسکن‌های ذخیره‌شده خوانده نشد.'
               : '$e';
         });
+      }
     }
   }
 
@@ -131,6 +178,8 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
   Future<void> _rebuild() async {
     final capture = _selected;
     if (capture == null || _working) return;
+    final cancellation = _cancellation = ProcessingCancellation();
+    _cancelling = false;
     setState(() {
       _working = true;
       _error = null;
@@ -139,7 +188,7 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
     });
     _channel.simulate = false;
     _events = _channel.events().listen((e) {
-      if (!mounted || e.type != 'processing') return;
+      if (!mounted || e.type != 'processing' || _cancelling) return;
       setState(() {
         _status = 'بازسازی روی گوشی: ${e.frameCount} از ${e.keyframes} عکس';
         _progress = e.coverage;
@@ -153,29 +202,159 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
       );
       final scan = await ScanProcessor.process(
         raw,
+        cancellation: cancellation,
         onStage: (stage) {
-          if (mounted)
+          if (mounted && !_cancelling) {
             setState(() {
               _status = stage.label;
               _progress = null;
             });
+          }
         },
       );
       await _events?.cancel();
+      cancellation.check();
       if (!mounted) return;
+      _cancellation = null;
       setState(() => _working = false);
       await Navigator.of(
         context,
       ).push(MaterialPageRoute<void>(builder: (_) => ViewerScreen(scan: scan)));
     } catch (e) {
       await _events?.cancel();
-      if (mounted)
+      if (mounted) {
         setState(() {
           _working = false;
-          _error = e is PlatformException
-              ? e.message ?? 'بازسازی این اسکن کامل نشد؛ عکس‌ها محفوظ‌اند.'
-              : '$e';
+          _error = _wasCancelled(e)
+              ? 'بازسازی لغو شد؛ عکس‌ها و مدل‌های قبلی محفوظ‌اند.'
+              : e is PlatformException
+                  ? e.message ?? 'بازسازی این اسکن کامل نشد؛ عکس‌ها محفوظ‌اند.'
+                  : '$e';
         });
+      }
+    } finally {
+      _cancellation = null;
+      _cancelling = false;
+      await _events?.cancel();
+      _events = null;
+    }
+  }
+
+  Future<void> _rebuildOpenMvs({
+    bool loadOnly = false,
+    bool mobileSurface = false,
+    int maxResolution = 960,
+  }) async {
+    final capture = _selected;
+    if (capture == null || _working) return;
+    final cancellation = _cancellation = ProcessingCancellation();
+    _cancelling = false;
+    setState(() {
+      _working = true;
+      _error = null;
+      _progress = null;
+      _status = 'در حال آماده‌سازی عکس‌ها...';
+    });
+    await _events?.cancel();
+    if (!loadOnly) {
+      _reconstructionClock = Stopwatch()..start();
+      _elapsedTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    }
+    _events = _channel.events().listen((event) {
+      if (!mounted || _cancelling || !event.status.startsWith('openmvs:')) {
+        return;
+      }
+      final phase = event.status.substring(8);
+      if (phase.startsWith('dense:')) {
+        setState(() {
+          _status = 'در حال بازسازی عمق سطح...';
+          _progress = reconstructionFraction(phase, 'dense');
+        });
+        return;
+      }
+      if (phase.startsWith('mobileGeometry:')) {
+        final parts = phase.split(':');
+        final completed = int.tryParse(parts[1]);
+        final total = int.tryParse(parts[2]);
+        setState(() {
+          _status = 'ساخت هندسه روی گوشی: ${parts[1]} از ${parts[2]} عکس';
+          _progress = completed != null && total != null && total > 0
+              ? completed / total
+              : null;
+        });
+        return;
+      }
+      final label = switch (phase) {
+        'mobileGeometry' => 'در حال ساخت هندسهٔ سبک روی گوشی...',
+        'resumingGeometry' => 'ادامهٔ بافت‌گذاری از سطح ذخیره‌شده...',
+        'cached' =>
+          'در حال بازکردن خروجی همین عکس‌ها؛ پردازش تکراری لازم نیست...',
+        'preparing' => 'در حال تطبیق عکس‌ها و آماده‌سازی هندسه...',
+        'loading' => 'در حال خواندن عکس‌های کالیبره‌شده...',
+        'dense' => 'در حال بازسازی عمق سطح...',
+        'mesh' => 'در حال ساخت سطح سه‌بعدی...',
+        'refine' => 'در حال اصلاح جزئیات سطح...',
+        'texture' => 'در حال انتقال بافت عکس‌ها به مدل...',
+        'complete' => 'در حال آماده‌سازی نمایش مدل...',
+        _ => 'در حال بازسازی روی گوشی...',
+      };
+      setState(() {
+        _status = label;
+        _progress = phase == 'dense' ? 0 : null;
+      });
+    });
+    try {
+      final result = await _channel.reconstructOpenMvs(
+        capture.id,
+        _size,
+        loadOnly: loadOnly,
+        mobileSurface: mobileSurface,
+        maxResolution: maxResolution,
+        planarSurfaces: _planarSurfaces,
+      );
+      cancellation.check();
+      if (result.scan.reconstructionReport?['textureAvailable'] != false) {
+        await attachOpenMvsTexture(
+          result.scan,
+          result.directory,
+          cancellation: cancellation,
+        );
+      }
+      _elapsedTimer?.cancel();
+      _reconstructionClock?.stop();
+      if (!mounted) return;
+      _cancellation = null;
+      setState(() => _working = false);
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => OpenMvsReviewScreen(
+            scan: result.scan,
+            directory: result.directory,
+          ),
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () => _error = _wasCancelled(e)
+              ? 'بازسازی لغو شد؛ عکس‌ها و مدل‌های قبلی محفوظ‌اند.'
+              : e is PlatformException
+                  ? e.message
+                  : '$e',
+        );
+        _revealError();
+      }
+    } finally {
+      _elapsedTimer?.cancel();
+      _elapsedTimer = null;
+      _reconstructionClock = null;
+      _cancellation = null;
+      _cancelling = false;
+      await _events?.cancel();
+      _events = null;
+      if (mounted) setState(() => _working = false);
     }
   }
 
@@ -200,17 +379,20 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
         context,
       ).push(MaterialPageRoute<void>(builder: (_) => ViewerScreen(scan: scan)));
     } catch (e) {
-      if (mounted)
+      if (mounted) {
         setState(() {
           _working = false;
           _error = '$e';
         });
+      }
     }
   }
 
   @override
   void dispose() {
+    _elapsedTimer?.cancel();
     _events?.cancel();
+    _scroll.dispose();
     super.dispose();
   }
 
@@ -228,7 +410,15 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
           child: _loading
               ? const Center(child: CircularProgressIndicator())
               : ListView(
+                  controller: _scroll,
                   children: [
+                    if (_error != null) ...[
+                      Text(
+                        _error!,
+                        style: const TextStyle(color: Colors.orangeAccent),
+                      ),
+                      const SizedBox(height: 16),
+                    ],
                     const Text(
                       'عکس‌های اصلی روی همین گوشی پردازش می‌شوند. اسکن قبلی محفوظ می‌ماند.',
                     ),
@@ -313,23 +503,64 @@ class _PhotoRebuildScreenState extends State<PhotoRebuildScreen> {
                           label: const Text('نمایش مدل اولیه برای مقایسه'),
                         ),
                       FilledButton.icon(
-                        onPressed: _working ? null : _rebuild,
+                        onPressed: _working
+                            ? null
+                            : _openMvsAvailable &&
+                                    _selected?.kind == ScanKind.object
+                                ? () => _rebuildOpenMvs(maxResolution: 640)
+                                : _rebuild,
                         icon: const Icon(Icons.auto_fix_high),
                         label: const Text('بازسازی روی گوشی'),
                       ),
+                      if (_openMvsAvailable &&
+                          _selected?.kind == ScanKind.object)
+                        FilledButton.icon(
+                          onPressed: _working
+                              ? null
+                              : () => _rebuildOpenMvs(mobileSurface: true),
+                          icon: const Icon(Icons.photo_library_outlined),
+                          label:
+                              const Text('بازسازی سبک با بافت عکس (آزمایشی)'),
+                        ),
+                      if (_openMvsAvailable &&
+                          _selected?.kind == ScanKind.object)
+                        OutlinedButton.icon(
+                          onPressed: _working ? null : () => _rebuildOpenMvs(),
+                          icon: const Icon(Icons.science_outlined),
+                          label:
+                              const Text('بازسازی کامل OpenMVS (جزئیات بیشتر)'),
+                        ),
+                      if (_openMvsAvailable &&
+                          _selected?.kind == ScanKind.object)
+                        OutlinedButton.icon(
+                          onPressed: _working
+                              ? null
+                              : () => _rebuildOpenMvs(loadOnly: true),
+                          icon: const Icon(Icons.image_outlined),
+                          label: const Text('نمایش خروجی ذخیره‌شدهٔ OpenMVS'),
+                        ),
                     ],
                     if (_working) ...[
                       const SizedBox(height: 20),
-                      LinearProgressIndicator(value: _progress),
+                      ReconstructionProgress(value: _progress),
                       const SizedBox(height: 12),
                       Text(_status),
-                    ],
-                    if (_error != null) ...[
-                      const SizedBox(height: 16),
-                      Text(
-                        _error!,
-                        style: const TextStyle(color: Colors.orangeAccent),
-                      ),
+                      if (_cancellation != null)
+                        OutlinedButton.icon(
+                          onPressed: _cancelling ? null : _cancelReconstruction,
+                          icon: const Icon(Icons.stop_circle_outlined),
+                          label: Text(
+                            _cancelling
+                                ? 'در حال انصراف...'
+                                : 'انصراف از بازسازی',
+                          ),
+                        ),
+                      if (_reconstructionClock != null)
+                        Text(
+                          'زمان سپری‌شده: '
+                          '${_reconstructionClock!.elapsed.inMinutes} دقیقه و '
+                          '${_reconstructionClock!.elapsed.inSeconds % 60} ثانیه',
+                        ),
                     ],
                   ],
                 ),

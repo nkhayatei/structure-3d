@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -41,9 +40,10 @@ extension ShadeModeLabel on ShadeMode {
       target.length == 3 &&
       [...camera, ...target].every((v) => v is num && v.isFinite)) {
     final direction = vm.Vector3(
-        (camera[0] as num).toDouble() - (target[0] as num).toDouble(),
-        (camera[1] as num).toDouble() - (target[1] as num).toDouble(),
-        (camera[2] as num).toDouble() - (target[2] as num).toDouble());
+      (camera[0] as num).toDouble() - (target[0] as num).toDouble(),
+      (camera[1] as num).toDouble() - (target[1] as num).toDouble(),
+      (camera[2] as num).toDouble() - (target[2] as num).toDouble(),
+    );
     if (direction.length > 1e-6) {
       return (
         yaw: math.atan2(direction.x, direction.z),
@@ -82,6 +82,14 @@ class MeshView extends StatefulWidget {
   /// Above this, solid/wire fall back to point rendering for responsiveness.
   static const int maxTrianglesForSolid = 200000;
 
+  /// Preserve photo-atlas surfaces in the background rasterizer. Wireframes
+  /// retain their smaller UI-thread budget; exports keep their full topology.
+  static int triangleLimit(MeshData mesh, ShadeMode mode) =>
+      mesh.photoTexture != null &&
+              (mode == ShadeMode.solid || mode == ShadeMode.heatmap)
+          ? 500000
+          : maxTrianglesForSolid;
+
   @override
   State<MeshView> createState() => _MeshViewState();
 }
@@ -95,6 +103,7 @@ class _MeshViewState extends State<MeshView> {
   // a camera distance that always frames the bounding sphere.)
   double _distance = 1.0;
   vm.Vector2 _pan = vm.Vector2.zero();
+  bool _interacting = false;
 
   // gesture bookkeeping
   double _startYaw = 0, _startPitch = 0, _startDist = 0;
@@ -125,6 +134,7 @@ class _MeshViewState extends State<MeshView> {
   Widget build(BuildContext context) {
     return GestureDetector(
       onScaleStart: (d) {
+        setState(() => _interacting = true);
         _startYaw = _yaw;
         _startPitch = _pitch;
         _startDist = _distance;
@@ -149,30 +159,40 @@ class _MeshViewState extends State<MeshView> {
           }
         });
       },
+      onScaleEnd: (_) => setState(() => _interacting = false),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(16),
         child: Stack(
           children: [
             Positioned.fill(
-              child: Builder(builder: (context) {
-                final painter = _MeshPainter(
-                  scan: widget.scan,
-                  mode: widget.mode,
-                  yaw: _yaw,
-                  pitch: _pitch,
-                  distance: _distance,
-                  pan: _pan,
-                  background: widget.background,
-                );
-                final surface = widget.mode == ShadeMode.solid ||
-                    widget.mode == ShadeMode.heatmap;
-                return surface &&
-                        !widget.scan.mesh.isEmpty &&
-                        widget.scan.mesh.triangleCount <=
-                            MeshView.maxTrianglesForSolid
-                    ? _DepthSurface(painter: painter)
-                    : CustomPaint(painter: painter);
-              }),
+              child: Builder(
+                builder: (context) {
+                  final painter = _MeshPainter(
+                    scan: widget.scan,
+                    mode: widget.mode,
+                    yaw: _yaw,
+                    pitch: _pitch,
+                    distance: _distance,
+                    pan: _pan,
+                    background: widget.background,
+                    interacting: _interacting,
+                  );
+                  final surface = widget.mode == ShadeMode.solid ||
+                      widget.mode == ShadeMode.heatmap;
+                  final points = widget.mode == ShadeMode.points ||
+                      widget.scan.mesh.isEmpty ||
+                      widget.scan.mesh.triangleCount >
+                          MeshView.triangleLimit(widget.scan.mesh, widget.mode);
+                  return points ||
+                          (surface &&
+                              !widget.scan.mesh.isEmpty &&
+                              widget.scan.mesh.triangleCount <=
+                                  MeshView.triangleLimit(
+                                      widget.scan.mesh, widget.mode,))
+                      ? _DepthSurface(painter: painter)
+                      : CustomPaint(painter: painter);
+                },
+              ),
             ),
             Positioned(
               bottom: 12,
@@ -217,8 +237,9 @@ class _DepthSurfaceState extends State<_DepthSurface> {
   void _queue(_MeshPainter painter, Size size) {
     if (size.isEmpty) return;
     final last = _last;
-    if (last != null && last.$2 == size && !painter.shouldRepaint(last.$1))
+    if (last != null && last.$2 == size && !painter.shouldRepaint(last.$1)) {
       return;
+    }
     _last = (painter, size);
     _pending = (painter, size);
     if (_running) return;
@@ -231,21 +252,46 @@ class _DepthSurfaceState extends State<_DepthSurface> {
       final (painter, size) = _pending!;
       _pending = null;
       try {
-        final scale = math.min(1.5, 720 / math.max(size.width, size.height));
-        final width = math.max(1, (size.width * scale).round());
-        final height = math.max(1, (size.height * scale).round());
+        final resolution = surfaceRasterSize(
+          size,
+          View.of(context).devicePixelRatio,
+          interacting: painter.interacting,
+        );
+        final width = resolution.$1, height = resolution.$2;
+        final pointFrame = painter.mode == ShadeMode.points ||
+            painter.scan.mesh.isEmpty ||
+            painter.scan.mesh.triangleCount >
+                MeshView.triangleLimit(painter.scan.mesh, painter.mode);
+        final mesh = painter.scan.mesh;
+        // Point frames do not need atlas data; photo surfaces do not need the
+        // dense cloud. Keep both out of unnecessary isolate message copies.
+        final frameMesh = pointFrame
+            ? MeshData(
+                positions: mesh.positions,
+                indices: mesh.indices,
+                normals: mesh.normals,
+                colors: mesh.colors,
+              )
+            : mesh;
         final bytes = await compute(
-            rasterizeSurface,
-            SurfaceFrameRequest(
-                painter.scan.mesh,
-                width,
-                height,
-                painter.yaw,
-                painter.pitch,
-                painter.distance,
-                painter.pan.x,
-                painter.pan.y,
-                painter.mode == ShadeMode.heatmap));
+          rasterizeSurface,
+          SurfaceFrameRequest(
+            frameMesh,
+            width,
+            height,
+            painter.yaw,
+            painter.pitch,
+            painter.distance,
+            painter.pan.x,
+            painter.pan.y,
+            painter.mode == ShadeMode.heatmap,
+            detailCloud: pointFrame || mesh.photoTexture == null
+                ? painter.scan.pointCloud
+                : null,
+            pointsOnly: pointFrame,
+            detailTolerance: surfaceDetailTolerance(painter.scan),
+          ),
+        );
         final image = await _rgbaImage(bytes, width, height);
         if (!mounted) {
           image.dispose();
@@ -266,29 +312,36 @@ class _DepthSurfaceState extends State<_DepthSurface> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      LayoutBuilder(builder: (context, constraints) {
-        final size = constraints.biggest;
-        _queue(widget.painter, size);
-        final painter = _displayed;
-        if (_error != null)
-          return const Center(
-              child: Text('نمایش سطح کامل نشد؛ دوباره مدل را باز کنید.'));
-        if (painter == null)
-          return ColoredBox(
+  Widget build(BuildContext context) => LayoutBuilder(
+        builder: (context, constraints) {
+          final size = constraints.biggest;
+          _queue(widget.painter, size);
+          final painter = _displayed;
+          if (_error != null) {
+            return const Center(
+              child: Text('نمایش سطح کامل نشد؛ دوباره مدل را باز کنید.'),
+            );
+          }
+          if (painter == null) {
+            return ColoredBox(
               color: widget.painter.background,
-              child: const Center(child: CircularProgressIndicator()));
-        return CustomPaint(
+              child: const Center(child: CircularProgressIndicator()),
+            );
+          }
+          return CustomPaint(
             painter: _MeshPainter(
-                scan: painter.scan,
-                mode: painter.mode,
-                yaw: painter.yaw,
-                pitch: painter.pitch,
-                distance: painter.distance,
-                pan: painter.pan,
-                background: painter.background,
-                surfaceImage: _image));
-      });
+              scan: painter.scan,
+              mode: painter.mode,
+              yaw: painter.yaw,
+              pitch: painter.pitch,
+              distance: painter.distance,
+              pan: painter.pan,
+              background: painter.background,
+              surfaceImage: _image,
+            ),
+          );
+        },
+      );
 
   @override
   void dispose() {
@@ -297,10 +350,37 @@ class _DepthSurfaceState extends State<_DepthSurface> {
   }
 }
 
+/// Use physical display pixels after a gesture ends, with a bounded memory cost.
+/// Gesture frames stay smaller; the final request is coalesced into a sharp frame.
+(int, int) surfaceRasterSize(
+  Size size,
+  double pixelRatio, {
+  bool interacting = false,
+}) {
+  final cap = interacting ? 720.0 : 1440.0;
+  final scale = math.min(pixelRatio, cap / math.max(size.width, size.height));
+  return (
+    math.max(1, (size.width * scale).round()),
+    math.max(1, (size.height * scale).round())
+  );
+}
+
+double surfaceDetailTolerance(Scan scan) {
+  final voxel = scan.reconstructionReport?['voxelSizeMeters'];
+  return voxel is num && voxel.isFinite && voxel > 0
+      ? voxel.toDouble().clamp(.001, .004)
+      : .002;
+}
+
 Future<ui.Image> _rgbaImage(Uint8List bytes, int width, int height) {
   final completer = Completer<ui.Image>();
   ui.decodeImageFromPixels(
-      bytes, width, height, ui.PixelFormat.rgba8888, completer.complete);
+    bytes,
+    width,
+    height,
+    ui.PixelFormat.rgba8888,
+    completer.complete,
+  );
   return completer.future;
 }
 
@@ -397,6 +477,7 @@ class _MeshPainter extends CustomPainter {
     required this.pan,
     required this.background,
     this.surfaceImage,
+    this.interacting = false,
   });
 
   final Scan scan;
@@ -405,6 +486,7 @@ class _MeshPainter extends CustomPainter {
   final vm.Vector2 pan;
   final Color background;
   final ui.Image? surfaceImage;
+  final bool interacting;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -463,9 +545,17 @@ class _MeshPainter extends CustomPainter {
     }
 
     final tris = m.triangleCount;
-    final forcePoints = tris > MeshView.maxTrianglesForSolid;
+    final forcePoints = tris > MeshView.triangleLimit(m, mode);
 
-    if (mode == ShadeMode.points || m.isEmpty || forcePoints) {
+    if (surfaceImage != null) {
+      final image = surfaceImage!;
+      canvas.drawImageRect(
+        image,
+        Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+        Offset.zero & size,
+        Paint()..filterQuality = FilterQuality.medium,
+      );
+    } else if (mode == ShadeMode.points || m.isEmpty || forcePoints) {
       if (scan.pointCloud != null && !scan.pointCloud!.isEmpty) {
         _paintPointsFast(
           canvas,
@@ -481,13 +571,6 @@ class _MeshPainter extends CustomPainter {
       } else {
         _paintPoints(canvas, m, null, project);
       }
-    } else if (surfaceImage != null) {
-      final image = surfaceImage!;
-      canvas.drawImageRect(
-          image,
-          Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
-          Offset.zero & size,
-          Paint()..filterQuality = FilterQuality.medium);
     } else {
       _paintTriangles(canvas, m, mvp, lightDir, project, w, h);
     }
@@ -495,8 +578,11 @@ class _MeshPainter extends CustomPainter {
     // Draw professional 3D axis indicator in the bottom-left corner
     _drawAxis(canvas, size, yaw, pitch);
     if (forcePoints && mode != ShadeMode.points) {
-      _hint(canvas, size,
-          'مدل بزرگ است؛ پیش‌نمایش به صورت نقاط نمایش داده می‌شود');
+      _hint(
+        canvas,
+        size,
+        'مدل بزرگ است؛ پیش‌نمایش به صورت نقاط نمایش داده می‌شود',
+      );
     }
   }
 
@@ -583,9 +669,11 @@ class _MeshPainter extends CustomPainter {
           );
         }
         final length = m.hasNormals ? normal.length : nl;
-        final lambert = length < 1e-9
-            ? .5
-            : .35 + .65 * (normal.dot(lightDir) / length).abs();
+        final lambert = m.hasColors && !heat
+            ? 1.0
+            : length < 1e-9
+                ? .5
+                : .35 + .65 * (normal.dot(lightDir) / length).abs();
         final Color base;
         if (heat) {
           final height =
@@ -658,7 +746,8 @@ class _MeshPainter extends CustomPainter {
 
     final isHeatmap = mode == ShadeMode.heatmap;
 
-    for (var i = 0; i < cloud.count; i++) {
+    final stride = math.max(1, (cloud.count / 50000).ceil());
+    for (var i = 0; i < cloud.count; i += stride) {
       final i3 = i * 3;
       final x = pos[i3], y = pos[i3 + 1], z = pos[i3 + 2];
 
@@ -673,6 +762,14 @@ class _MeshPainter extends CustomPainter {
 
       final sx = (ndcX * 0.5 + 0.5) * w + panPx.dx;
       final sy = (1 - (ndcY * 0.5 + 0.5)) * h + panPx.dy;
+      if (!sx.isFinite ||
+          !sy.isFinite ||
+          sx < -2 ||
+          sy < -2 ||
+          sx > w + 2 ||
+          sy > h + 2) {
+        continue;
+      }
 
       if (isHeatmap) {
         // Physical height only; this is not an accuracy/confidence estimate.
@@ -854,6 +951,7 @@ class _MeshPainter extends CustomPainter {
       old.distance != distance ||
       old.pan != pan ||
       old.mode != mode ||
+      old.interacting != interacting ||
       old.surfaceImage != surfaceImage ||
       old.background != background ||
       old.scan.mesh != scan.mesh;
@@ -872,13 +970,40 @@ Future<Uint8List> renderScanToPng(
   final orbit = initialSurfaceOrbit(scan);
   final viewYaw = yaw ?? orbit.yaw, viewPitch = pitch ?? orbit.pitch;
   ui.Image? surface;
-  if ((mode == ShadeMode.solid || mode == ShadeMode.heatmap) &&
-      !scan.mesh.isEmpty &&
-      scan.mesh.triangleCount <= MeshView.maxTrianglesForSolid) {
+  final pointFrame = mode == ShadeMode.points ||
+      scan.mesh.isEmpty ||
+      scan.mesh.triangleCount > MeshView.triangleLimit(scan.mesh, mode);
+  if (pointFrame ||
+      ((mode == ShadeMode.solid || mode == ShadeMode.heatmap) &&
+          !scan.mesh.isEmpty &&
+          scan.mesh.triangleCount <= MeshView.triangleLimit(scan.mesh, mode))) {
+    final mesh = scan.mesh;
+    final frameMesh = pointFrame
+        ? MeshData(
+            positions: mesh.positions,
+            indices: mesh.indices,
+            normals: mesh.normals,
+            colors: mesh.colors,
+          )
+        : mesh;
     final bytes = await compute(
-        rasterizeSurface,
-        SurfaceFrameRequest(scan.mesh, size.width.toInt(), size.height.toInt(),
-            viewYaw, viewPitch, 1, 0, 0, mode == ShadeMode.heatmap));
+      rasterizeSurface,
+      SurfaceFrameRequest(
+        frameMesh,
+        size.width.toInt(),
+        size.height.toInt(),
+        viewYaw,
+        viewPitch,
+        1,
+        0,
+        0,
+        mode == ShadeMode.heatmap,
+        detailCloud:
+            pointFrame || mesh.photoTexture == null ? scan.pointCloud : null,
+        pointsOnly: pointFrame,
+        detailTolerance: surfaceDetailTolerance(scan),
+      ),
+    );
     surface = await _rgbaImage(bytes, size.width.toInt(), size.height.toInt());
   }
   final recorder = ui.PictureRecorder();

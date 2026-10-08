@@ -13,6 +13,13 @@ add_library(
         cap_markers.cpp
         photo_reconstruction.cpp)
 
+get_filename_component(STRUCTURA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+set(OPENMVS_INPUT_HEADERS "${STRUCTURA_ROOT}/build/openmvs-deps/src/openmvs/libs")
+if(EXISTS "${OPENMVS_INPUT_HEADERS}/MVS/Interface.h")
+    target_include_directories(structura_mesher PRIVATE "${OPENMVS_INPUT_HEADERS}")
+    target_compile_definitions(structura_mesher PRIVATE STRUCTURA_OPENMVS_INPUT)
+endif()
+
 # Flutter profile builds configure CMake as Debug. The pixel/SGM loops still
 # need optimisation to finish in reasonable time on a phone.
 target_compile_options(structura_mesher PRIVATE -O3)

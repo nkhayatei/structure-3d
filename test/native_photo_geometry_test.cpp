@@ -229,6 +229,27 @@ int main() {
         }
         noisy.push_back(track);
     }
+    // Match unions may contain a repeated label in one photograph. A majority
+    // of correct calibrated rays must recover the true point and discard that
+    // observation BEFORE it can drag the camera to the 25 mm correction limit.
+    std::vector<Track> supportedTracks;
+    for(const auto& track:noisy) {
+        Track recovered;assert(supportedFeatureTrack(posed,track.obs,recovered));
+        assert(cv::norm(recovered.point-track.point)<1e-8);
+        assert(recovered.obs.size()==4);
+        for(const auto& o:recovered.obs)assert(o.view!=3);
+        supportedTracks.push_back(std::move(recovered));
+    }
+    refine(posed,supportedTracks);
+    for(const auto& camera:posed)assert(cv::norm(camera.center()+camera.initialR.t()*camera.initialT)<1e-8);
+    auto stationary=posed;
+    for(auto& camera:stationary)camera.t=Vec3d(0,0,0);
+    Track rejectedTrack;
+    assert(!supportedFeatureTrack(stationary,noisy.front().obs,rejectedTrack));
+    auto impossible=noisy.front().obs;
+    for(size_t i=0;i<impossible.size();++i)impossible[i].pixel+=cv::Point2d(i*83,i*i*51);
+    assert(!supportedFeatureTrack(posed,impossible,rejectedTrack));
+    std::cout<<"Robust feature initialization recovers metric truth, rejects repeated-label outliers and zero-baseline unions.\n";
     refine(posed,noisy);
     for(auto& camera:posed) {
         assert(cv::norm(camera.center()+camera.initialR.t()*camera.initialT)<=.0250001);

@@ -32,8 +32,8 @@ class ScanPackageLogger(private val context: Context) {
     
     private val executor = Executors.newSingleThreadExecutor()
     private val pendingFrames = AtomicInteger(0)
-    private var isRecording = false
-    private var frameIndex = 0
+    @Volatile private var isRecording = false
+    @Volatile private var frameIndex = 0
     private var sessionId = ""
     val savedFrames: Int get() = frameIndex
     private var objectCapture = false
@@ -47,9 +47,14 @@ class ScanPackageLogger(private val context: Context) {
         photoSelection.orbitProgress(floatArrayOf(center.x,center.y,center.z))
     
     // Keyframing state
-    private var lastSavedPose: Pose? = null
-    private var lastSavedTime: Long = 0
+    @Volatile private var lastSavedPose: Pose? = null
+    @Volatile private var lastSavedTime: Long = 0
     private var lastConsideredTime: Long = 0
+    private var photoCandidates=0
+    private var badExposurePhotos=0
+    private var severeBlurPhotos=0
+    private var redundantPhotos=0
+    private var improvedPhotos=0
     private val MIN_DISTANCE_M = 0.05f // 5 cm
     private val MIN_ROTATION_RAD = 0.087f // ~5 degrees
     private val MIN_TIME_MS = 500L // Diagnostic snapshots, separate from depth fusion.
@@ -63,6 +68,7 @@ class ScanPackageLogger(private val context: Context) {
         lastSavedPose = null
         lastSavedTime = 0
         lastConsideredTime = 0
+        photoCandidates=0;badExposurePhotos=0;severeBlurPhotos=0;redundantPhotos=0;improvedPhotos=0
         photoSelection.clear()
         
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -93,7 +99,7 @@ class ScanPackageLogger(private val context: Context) {
         confidenceImage: android.media.Image? = null,
         depthIntrinsics: CameraIntrinsics? = null,
     ) {
-        if (!isRecording || pendingFrames.get() >= 2 || (!objectCapture && frameIndex >= 160)) return
+        if (!isRecording || pendingFrames.get() >= (if(objectCapture)1 else 2) || (!objectCapture && frameIndex >= 160)) return
         val cameraIntrinsics = frame.camera.imageIntrinsics
         
         val currentTime = SystemClock.elapsedRealtime()
@@ -129,19 +135,21 @@ class ScanPackageLogger(private val context: Context) {
                 if (dist > (if (objectCapture) 0.01f else MIN_DISTANCE_M) || minRotDist > MIN_ROTATION_RAD) {
                     shouldSave = true
                 }
+                // Occasionally recheck a stationary view: a sharper replacement
+                // after settling is useful, another identical JPEG is not.
+                if(objectCapture && dt>=1500 && currentTime-lastConsideredTime>=1500)shouldSave=true
             }
         }
         
         if (!shouldSave) return
-        if(objectCapture && photoSelection.size>=160) {
+        if(objectCapture) {
             if(currentTime-lastConsideredTime<250L)return
             lastConsideredTime=currentTime
         }
         
         val forward = pose.rotateVector(floatArrayOf(0f, 0f, -1f))
         val viewpoint = floatArrayOf(pose.tx(), pose.ty(), pose.tz(), forward[0], forward[1], forward[2])
-        val currentFrameIndex = if(objectCapture) photoSelection.propose(viewpoint) else frameIndex
-        if(currentFrameIndex<0)return
+        var currentFrameIndex = if(objectCapture) -1 else frameIndex
         val displayX = frame.camera.pose.inverse().compose(frame.camera.displayOrientedPose)
             .rotateVector(floatArrayOf(1f, 0f, 0f))
         val displayRotation = PhotoOrientation.quarterTurnDegrees(displayX[0], displayX[1])
@@ -149,7 +157,7 @@ class ScanPackageLogger(private val context: Context) {
         // Extract data on main thread/render thread to avoid Image being closed
         // 1. Intrinsics
         var intrinsicsJson: JSONObject? = null
-        if (cameraIntrinsics != null && currentFrameIndex == 0) {
+        if (cameraIntrinsics != null && frameIndex == 0) {
             val f = cameraIntrinsics.focalLength
             val p = cameraIntrinsics.principalPoint
             val dims = cameraIntrinsics.imageDimensions
@@ -225,12 +233,9 @@ class ScanPackageLogger(private val context: Context) {
         // A missing CPU image is not a captured photograph. Preserve the gate
         // so the next available frame can retry, instead of consuming capacity.
         if (objectCapture && rgb == null) return
-        lastSavedPose = pose
-        lastSavedTime = currentTime
-        if(objectCapture) {
-            photoSelection.commit(currentFrameIndex,viewpoint)
-            frameIndex=photoSelection.size
-        } else frameIndex++
+        if(!objectCapture) {
+            lastSavedPose = pose;lastSavedTime = currentTime;frameIndex++
+        }
         
         // 4. Depth Data
         var depthBytes: ByteArray? = null
@@ -254,6 +259,35 @@ class ScanPackageLogger(private val context: Context) {
         pendingFrames.incrementAndGet()
         executor.submit {
             try {
+                val quality=if(objectCapture)rgb!!.photoQuality() else null
+                var headJpeg:ByteArray?=null
+                var headIds:IntArray?=null
+                if(quality!=null) {
+                    ++photoCandidates
+                    if(quality.rejection!=null && quality.rejection!="severeBlur") {
+                        ++badExposurePhotos
+                        return@submit
+                    }
+                    if(headCapture) {
+                        headJpeg=encodeJpeg(rgb!!)
+                        headIds=try { HeadCapMarkers.detectNative(headJpeg) } catch(e:Exception) {
+                            Log.w(TAG,"Cap detector failed; preserving photo",e);null
+                        }
+                        headMarkersVisible=headIds?.size ?: 0
+                    }
+                    val newMarkerEvidence=headCapture && (headIds==null || headIds.any {it !in seenHeadIds})
+                    currentFrameIndex=photoSelection.propose(viewpoint,quality,newMarkerEvidence)
+                    if(currentFrameIndex<0) {
+                        if(quality.rejection=="severeBlur")++severeBlurPhotos else ++redundantPhotos
+                        return@submit
+                    }
+                    poseObj.put("frame",currentFrameIndex)
+                    poseObj.put("photoQuality",JSONObject().apply {
+                        put("meanLuma",quality.mean);put("contrast",quality.contrast)
+                        put("sharpness",quality.sharpness)
+                        put("blurSuspected",quality.rejection=="severeBlur")
+                    })
+                }
                 if (intrinsicsJson != null) {
                     val file = File(outputDir, "camera_intrinsics.json")
                     FileWriter(file).use { it.write(intrinsicsJson.toString(2)) }
@@ -262,14 +296,9 @@ class ScanPackageLogger(private val context: Context) {
                 if (rgb != null) {
                     val file = File(rgbOutputDir, String.format("frame_%05d.jpg", currentFrameIndex))
                     val temporary = File(rgbOutputDir, "${file.name}.tmp")
-                    val jpeg = encodeJpeg(rgb)
+                    val jpeg = headJpeg ?: encodeJpeg(rgb)
                     if(headCapture) {
-                        val ids=try { HeadCapMarkers.detectNative(jpeg) } catch(e: Exception) { Log.w(TAG,"Cap detector failed; preserving photo",e); intArrayOf() }
-                        poseObj.put("headCapMarkerIds",org.json.JSONArray(ids.toList()))
-                        headMarkersVisible=ids.size
-                        seenHeadIds.addAll(ids.toList())
-                        headMarkersSeen=seenHeadIds.size
-                        headRegionsSeen=seenHeadIds.map { if(it==48)8 else it/6 }.toSet().size
+                        poseObj.put("headCapMarkerIds",org.json.JSONArray((headIds ?: intArrayOf()).toList()))
                     }
                     FileOutputStream(temporary).use { it.write(jpeg) }
                     SavedPhotoPreview.writeOrientation(temporary, displayRotation)
@@ -288,6 +317,19 @@ class ScanPackageLogger(private val context: Context) {
                     val confidenceDir = File(outputDir, "confidence").apply { mkdirs() }
                     File(confidenceDir, String.format("confidence_%05d.bin", currentFrameIndex))
                         .writeBytes(confidenceBytes)
+                }
+                // Count/commit only successfully saved photographs. Rejected
+                // candidates never consume slots, change poses or get files.
+                if(objectCapture) {
+                    if(currentFrameIndex<photoSelection.size)++improvedPhotos
+                    photoSelection.commit(currentFrameIndex,viewpoint,quality)
+                    frameIndex=photoSelection.size
+                    lastSavedTime=currentTime;lastSavedPose=pose
+                    if(headCapture) {
+                        seenHeadIds.addAll((headIds ?: intArrayOf()).toList())
+                        headMarkersSeen=seenHeadIds.size
+                        headRegionsSeen=seenHeadIds.map {if(it==48)8 else it/6}.toSet().size
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error saving frame $currentFrameIndex", e)
@@ -316,6 +358,13 @@ class ScanPackageLogger(private val context: Context) {
                     put("frameCount", frameIndex)
                     put("timestamp", System.currentTimeMillis())
                     put("provider", if (objectCapture) "onDevicePhotos" else "rawDepth")
+                    if(objectCapture)put("photoSelection",JSONObject().apply {
+                        put("version","capture-quality-v2")
+                        put("candidates",photoCandidates);put("retained",frameIndex)
+                        put("rejectedExposure",badExposurePhotos);put("rejectedSevereBlur",severeBlurPhotos)
+                        put("rejectedRedundantOrCapacity",redundantPhotos);put("replaced",improvedPhotos)
+                        put("physicalAccuracyValidated",false)
+                    })
                 }
                 FileWriter(File(baseDir, "manifest.json")).use { it.write(manifest.toString(2)) }
                 
